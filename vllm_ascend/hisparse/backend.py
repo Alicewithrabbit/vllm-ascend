@@ -13,6 +13,8 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
+from vllm_ascend.hisparse import avsg_enabled
+
 if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -62,7 +64,11 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
     per actual group, and fresh C8 lengths for each consumed binding generation.
     Core's total-consumption measurement includes these retained allocations.
     """
+    from vllm.config import get_current_vllm_config_or_none
     from vllm.v1.worker.workspace import current_workspace_manager
+    from vllm_ascend import ascend_config
+    if avsg_enabled(get_current_vllm_config_or_none() or ascend_config._INIT_VLLM_CONFIG):
+        return
 
     for layer in forward_context.values():
         cache = getattr(layer, "hisparse_cache", None)
@@ -141,6 +147,9 @@ class AscendHiSparseBackend(HiSparseBackend):
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
         from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
+
+        if avsg_enabled(getattr(runtime.host_pool, "vllm_config", None)):
+            return None
 
         group = runtime.index_group
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)

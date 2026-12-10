@@ -26,7 +26,7 @@ from vllm_ascend.attention.sfa_v1 import (
     needs_pcp_kv_gather,
 )
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.hisparse import cache_ops
+from vllm_ascend.hisparse import avsg, avsg_enabled, cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
@@ -146,7 +146,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=AscendHiSparseMetadata, **kwargs)
-        _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
+        if not avsg_enabled(vllm_config):
+            _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
         if self.use_pcp:
             # Core PCP creates a new int64 idx_mapping per batch; the resolver
@@ -188,7 +189,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
                 get_pcp_group().world_size if needs_pcp_kv_gather(metadata, self.is_pcp_decode_sharded) else 1
             )
             prepare_pcp_query_metadata(metadata, self._pcp_request_state_indices, local_states, write_world_size)
-        if metadata.num_prefills:
+        if metadata.num_prefills and not avsg_enabled(self.vllm_config):
             # All layers in this metadata batch share the same token extent.
             rows = torch.arange(metadata.num_input_tokens, dtype=torch.int32, device=self.device)
             assert metadata.query_start_loc is not None
@@ -249,6 +250,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if not isinstance(self.index_group, HiSparseMLAIndexGroup):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
+        self._avsg = avsg_enabled(self.vllm_config)
         self.topk = self.index_group.logical_topk_indices.shape[-1]
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
@@ -387,7 +389,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 attn_metadata=attn_metadata,
             )
         cache = self.hisparse_cache
-        destination, mapping, _ = hisparse_write_target(cache, attn_metadata, rows, slot_mapping.numel())
+        if self._avsg:
+            destination, mapping = avsg.write_target(cache, attn_metadata, rows)
+        else:
+            destination, mapping, _ = hisparse_write_target(cache, attn_metadata, rows, slot_mapping.numel())
         result = super()._sfa_preprocess_prolog_v3(
             hidden_states,
             (destination.unsqueeze(2),),
@@ -396,7 +401,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self._prolog_slot_mapping(mapping, rows),
             attn_metadata=attn_metadata,
         )
-        finish_hisparse_kv_update(cache, attn_metadata)
+        if not self._avsg:
+            finish_hisparse_kv_update(cache, attn_metadata)
         return result
 
     def _sync_pcp_kv_cache(self, kv_cache, attn_metadata):
@@ -422,6 +428,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         finish_hisparse_kv_update(cache, attn_metadata)
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
+        if self._avsg:
+            return AscendSFAImpl.forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output)
         if self.enable_sparse_sfa_c8:
             self._c8_length_workspace()
             if self.pcp_enabled:
@@ -734,6 +742,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         block_table=None,
     ):
         metadata = attn_metadata
+        if self._avsg:
+            return avsg.run(
+                self, ql_nope, q_pe, topk_indices, metadata, actual_seq_lengths_query, actual_seq_lengths_key
+            )
         logical = topk_indices.squeeze(1) if topk_indices.ndim == 3 else topk_indices
         assert metadata.req_id_per_token is not None
         assert metadata.query_start_loc is not None
