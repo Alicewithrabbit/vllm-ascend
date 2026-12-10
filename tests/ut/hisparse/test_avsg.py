@@ -236,3 +236,62 @@ def test_host_mirror_overlap_skips_avsg_worker():
 
     assert avsg.AVSGConnectorWorker is not AscendHiSparseConnectorWorker
     assert not issubclass(avsg.AVSGConnectorWorker, AscendHiSparseConnectorWorker)
+
+
+def test_avsg_worker_standalone_vs_shared_pd_writer_and_marker():
+    page, width = 128, 656
+    table = torch.ones((2, 4), dtype=torch.int32)
+    backing = torch.zeros((8 * page * width,), dtype=torch.int8)
+    impl = NS(enable_sparse_sfa_c8=True, preprocess_type=avsg.PreprocessType.PROLOG_V3, pcp_enabled=False, topk=128)
+    base_cfg = lambda kv_cfg: NS(
+        attention_config=NS(hisparse_config=NS()),
+        kv_transfer_config=kv_cfg,
+        compilation_config=NS(static_forward_context={"l0": NS(impl=impl)}),
+    )
+
+    # 1. Standalone private Host on TP8 follower: writes locally, no cross-TP marker barrier.
+    h_private = _make_strided_handle(object(), True, table, backing, 256, 0)
+    h_private.runtime.host_pool.vllm_config = base_cfg(None)
+    w_priv = object.__new__(avsg.AVSGConnectorWorker)
+    w_priv.vllm_config = h_private.runtime.host_pool.vllm_config
+    w_priv._initialized = False
+    with (
+        patch.object(avsg, "max_decode_query_len", return_value=4),
+        patch.object(avsg, "get_tp_group", return_value=NS(world_size=8, rank_in_group=3, device_group=object())),
+    ):
+        w_priv.initialize([h_private], ["l0"], 2, 8, torch.device("cpu"), [], is_host_writer=True)
+    assert w_priv.writer is True
+    assert w_priv.marker is None
+    assert w_priv.shared_host_region is None
+
+    # 2. Shared PD Host on TP8 follower: manager supplies shared region & writer=False -> marker active.
+    shared_region = object()
+    pd_kv_cfg = NS(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "HiSparseConnector", "kv_role": "kv_consumer"},
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+                },
+            ]
+        },
+    )
+    h_pd = _make_strided_handle(object(), True, table, backing, 256, 0)
+    h_pd.runtime.host_pool.vllm_config = base_cfg(pd_kv_cfg)
+    w_pd = object.__new__(avsg.AVSGConnectorWorker)
+    w_pd.vllm_config = h_pd.runtime.host_pool.vllm_config
+    w_pd._initialized = False
+    fake_mgr = NS(shared_region=shared_region, is_host_writer=False)
+    with (
+        patch.object(avsg, "max_decode_query_len", return_value=4),
+        patch.object(avsg, "get_tp_group", return_value=NS(world_size=8, rank_in_group=3, device_group=object())),
+        patch.object(avsg.AscendHiSparseOffloadManager, "from_host_pool", return_value=fake_mgr),
+    ):
+        w_pd.initialize([h_pd], ["l0"], 2, 8, torch.device("cpu"), [])
+    assert w_pd.writer is False
+    assert w_pd.is_host_writer is False
+    assert w_pd.shared_host_region is shared_region
+    assert w_pd.marker is not None

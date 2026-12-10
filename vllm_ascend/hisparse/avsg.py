@@ -21,6 +21,7 @@ from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.attention.utils import PreprocessType
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.c8 import c8_storage_view, compact_c8_indices
+from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
 
 
 def configure_avsg_scheduler(coord) -> None:
@@ -207,12 +208,20 @@ class AVSGConnectorWorker(_core.HiSparseConnectorWorker):
             ok = impl.enable_sparse_sfa_c8 and impl.preprocess_type == PreprocessType.PROLOG_V3 and not impl.pcp_enabled
             assert ok and rt.kv_dtype == torch.int8 and 0 < impl.topk <= 2048 and rt.region_stride >= max_q * impl.topk
         rt0, tp = cache_handles[0].runtime, get_tp_group()
+        cfg = getattr(rt0.host_pool, "vllm_config", None)
+        mgr = (
+            AscendHiSparseOffloadManager.from_host_pool(rt0.host_pool)
+            if shared_host_region is not None or (cfg is not None and uses_memfabric_pd(cfg.kv_transfer_config))
+            else None
+        )
+        shared = mgr.shared_region if mgr is not None else shared_host_region
+        writer = mgr.is_host_writer if mgr is not None else is_host_writer
         self.__dict__.update(
-            tp=tp, groups={}, owners=(), epoch=0, writer=tp.rank_in_group == 0, _initialized=True,
+            tp=tp, groups={}, owners=(), epoch=0, writer=writer, _initialized=True,
             row_epochs=rt0.hot_block_table.new_zeros((max_num_reqs,)),
-            marker=rt0.hot_block_table.new_zeros(1) if tp.world_size > 1 else None,
+            marker=rt0.hot_block_table.new_zeros(1) if (shared is not None and tp.world_size > 1) else None,
             host_num_blocks=host_num_blocks, pinned_host_pools=pinned_host_pools,
-            shared_host_region=shared_host_region, is_host_writer=is_host_writer,
+            shared_host_region=shared, is_host_writer=writer,
             cache_handles=cache_handles, request_state_indices=rt0.request_state_indices,
             host_caches=tuple(h.runtime.host_cache for h in cache_handles), _slot_mapping_staging=None,
             dma_stream=None, _completed_host_copy_dst_ids=[], _pending_invalid_block_ids=[],
