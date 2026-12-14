@@ -111,8 +111,10 @@ public:
         pipe_->InitBuffer(workBuf_, selKvActSeqUb_ + tmpbuffUb_); // Per-core sequence output followed by reusable status and scratch buffers.
 
         // For GM_Address
-        // Decode owns one hash row per persistent request state, independent of batch order.
-        selKvBlockStatusGm_.SetGlobalBuffer((__gm__ int32_t*)selection_kv_block_status);
+        // [batchsize, statesize * 2], initialized to -1 for an empty cache.
+        // With Resident, request state selects the row instead of batch order.
+        selKvBlockStatusGm_.SetGlobalBuffer(
+            (__gm__ int32_t*)selection_kv_block_status);
         // [batchsize, seq, headnum, topk] token粒度=groupid * selection_topk_block_size
         selTopKIndicesGm_.SetGlobalBuffer((__gm__ int32_t*)selection_topk_indices);
 
@@ -132,30 +134,21 @@ public:
         fullKvBlockTableGm_.SetGlobalBuffer((__gm__ int32_t*)full_kv_block_table);
     }
 
-    __aicore__ inline void BindResident(GM_ADDR logical, GM_ADDR resident, GM_ADDR state,
-        GM_ADDR valid)
+    __aicore__ inline void BindResident(GM_ADDR logical, GM_ADDR resident, GM_ADDR state, GM_ADDR valid)
     {
-        if (tiling_->attentionBlockStride == 0 || blkIdx_ >= tiling_->stageOneUsedCoreNum) {
+        if (!useResident_ || blkIdx_ >= tiling_->stageOneUsedCoreNum) {
             return;
         }
-        useResident_ = true;
         logicalGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(logical));
         residentGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(resident));
         stateGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(state));
-        // Only trailing graph padding shortens the TND prefix. Interior holes keep
-        // their positions with empty attention and zero Copy count.
-        GlobalTensor<int32_t> validRows;
-        validRows.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(valid));
-        int64_t cap = validRows.GetValue(0);
-        cap = cap < tiling_->t ? cap : tiling_->t;
-        for (int64_t row = tiling_->batchsize - 1; row >= 0; --row) {
-            if (stateGm_.GetValue(row) >= 0 && fullKvActualSeqGm_.GetValue(row) > 0) {
-                int64_t end = fullQActualSeqGm_.GetValue(row);
-                activeEnd_ = cap < end ? cap : end;
-                activeEnd_ = activeEnd_ < 0 ? 0 : activeEnd_;
-                break;
-            }
+        // Ignore trailing graph padding, keeping interior holes in their TND positions.
+        int64_t last = tiling_->batchsize - 1;
+        while (last >= 0 && (stateGm_.GetValue(last) < 0 || fullKvActualSeqGm_.GetValue(last) <= 0)) {
+            --last;
         }
+        activeEnd_ = Std::min(tiling_->t, *reinterpret_cast<__gm__ int32_t*>(valid));
+        activeEnd_ = last < 0 ? 0 : GetActualQSeqLen(last);
     }
 
     __aicore__ inline void Process()
@@ -348,9 +341,7 @@ private:
     __aicore__ inline int64_t GetActualQSeqLen(int64_t bsIdx)
     {
         if (useResident_) {
-            int64_t end = fullQActualSeqGm_.GetValue(bsIdx);
-            end = end < 0 ? 0 : end;
-            return end < activeEnd_ ? end : activeEnd_;
+            return Std::max(0, Std::min(fullQActualSeqGm_.GetValue(bsIdx), activeEnd_));
         }
         return fullQActualSeqGm_.GetValue(bsIdx);
     }
@@ -844,7 +835,6 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
     }
 
-    template<bool Attention = false>
     __aicore__ inline void BlockTableLookupVec(
         LocalTensor<int32_t>& idxLocal,
         LocalTensor<int32_t>& localBlkTable,
@@ -854,12 +844,11 @@ private:
         int32_t blockSize,
         int32_t blockSizeLog2,
         int32_t maxBlockNum,
-        uint64_t count)
+        uint64_t count, const LocalTensor<int32_t>* attentionIds = nullptr)
     {
-        if constexpr (!Attention) {
-            AscendC::Muls(idxLocal, idxLocal, static_cast<int32_t>(tiling_->selTopKBlockSize), count);
-            AscendC::PipeBarrier<PIPE_V>();
-        }
+        const int32_t scale = attentionIds ? 1 : static_cast<int32_t>(tiling_->selTopKBlockSize);
+        AscendC::Muls(idxLocal, attentionIds ? *attentionIds : idxLocal, scale, count);
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::ShiftRight(blockTableIdx, idxLocal, blockSizeLog2, count);
         AscendC::PipeBarrier<PIPE_V>();
         BitwiseModPowerOfTwo(idxLocal, blockSize, cursor.Fork(), count);
@@ -877,7 +866,7 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
 
         // Only attention consumes physical rows. Copy applies its own destination stride.
-        int32_t stride = Attention ? static_cast<int32_t>(tiling_->attentionBlockStride) : blockSize;
+        const int32_t stride = attentionIds ? static_cast<int32_t>(tiling_->attentionBlockStride) : blockSize;
         AscendC::Muls(blockTableIdx, blockNumIdx, stride, count);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Add(idxLocal, idxLocal, blockTableIdx, count);
@@ -979,13 +968,6 @@ private:
 
     }
 
-    __aicore__ inline void ReadInts(LocalTensor<int32_t> dst, GlobalTensor<int32_t> src, int32_t size)
-    {
-        DataCopyExtParams params{1, static_cast<uint32_t>(size * sizeof(int32_t)), 0, 0, 0};
-        DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
-        DataCopyPad(dst, src, params, pad);
-    }
-
     // The first lookup leaves misses as logical IDs for Match. The second
     // consumes slots. -(row + 2) bypasses the hash and maps padding to itself.
     template<bool Resident>
@@ -1009,10 +991,8 @@ private:
             CompareEq(mask, tmp, ids, k);
             GatherByBitMask(tokens, mask, ids, live, k);
         }
-        AscendC::Adds(rows, tokens, 0, k);
-        PipeBarrier<PIPE_V>();
-        BlockTableLookupVec<true>(rows, pages, tmp, blocks, cursor, tiling_->selKvBlockSize,
-            tiling_->selKvBlockSizeLog2, cols, k);
+        BlockTableLookupVec(rows, pages, tmp, blocks, cursor, tiling_->selKvBlockSize,
+            tiling_->selKvBlockSizeLog2, cols, k, &tokens);
         AscendC::Adds(tmp, tokens, 1, k);
         PipeBarrier<PIPE_V>();
         AscendC::Min(tmp, tmp, blocks, k);
@@ -1044,37 +1024,41 @@ private:
         TempBufferCursor cursor)
     {
         int32_t used = (first + end - begin + tiling_->fullKvBlockSize - 1) >> tiling_->fullKvBlockSizeLog2;
-        int32_t cols = used < tiling_->residentCols ? used : static_cast<int32_t>(tiling_->residentCols);
+        const int32_t cols = Std::min(used, tiling_->residentCols);
         auto pages = cursor.Alloc<int32_t>(cols + 1);
         auto ids = cursor.Alloc<int32_t>(tiling_->topk);
-        ReadInts(pages, residentGm_[state * tiling_->residentStride], cols);
+        DataCopyExtParams copy{1, static_cast<uint32_t>(cols * sizeof(int32_t)), 0, 0, 0};
+        DataCopyPad(pages, residentGm_[state * tiling_->residentStride], copy, DataCopyPadExtParams<int32_t>{});
         SetWaitFlag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
         pages.SetValue(cols, 0);
         SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
-        int32_t prefix = 0;
+        copy.blockLen = tiling_->topk * sizeof(int32_t);
+        int32_t pending = begin;
         for (int32_t q = begin; q < end; ++q) {
-            ReadInts(ids, logicalGm_[q * tiling_->logicalStride], tiling_->topk);
+            DataCopyPad(ids, logicalGm_[q * tiling_->logicalStride], copy, DataCopyPadExtParams<int32_t>{});
             SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
-            prefix += MapRows<true>(ids, pages, cols + 1, cursor, first + q - begin, q == begin + prefix);
+            pending += MapRows<true>(ids, pages, cols + 1, cursor, first + q - begin, q == pending);
             SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
             CopyOutTopKIndices(q, ids);
             SetWaitFlag<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
         }
-        return prefix;
+        PipeBarrier<PIPE_ALL>();
+        return pending;
     }
 
-    __aicore__ inline void ClearPadding(int32_t begin, int32_t end, TempBufferCursor cursor)
+    __aicore__ inline void ClearPadding(int32_t begin, int32_t end)
     {
         if (begin >= end) {
             return;
         }
-        auto ids = cursor.Alloc<int32_t>(tiling_->topk);
+        auto ids = selTopKIdxQue_.AllocTensor<int32_t>();
         AscendC::Duplicate(ids, INVALID_SLOT, tiling_->topk);
         SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
         for (int32_t q = begin; q < end; ++q) {
             CopyOutTopKIndices(q, ids);
         }
         PipeBarrier<PIPE_ALL>();
+        selTopKIdxQue_.FreeTensor(ids);
     }
 
     __aicore__ inline void StageOne(){
@@ -1092,15 +1076,12 @@ private:
         int32_t lastBatchId = firstBatchId + stageOneLoopNum_ - 1;
         int64_t gmStart = (firstBatchId == 0) ? 0 : GetActualQSeqLen(firstBatchId - 1) * tiling_->headnum;
         int64_t gmEnd = GetActualQSeqLen(lastBatchId) * tiling_->headnum;
-        const bool lastDecodeCore = useResident_ && lastBatchId == tiling_->batchsize - 1;
-        if (lastDecodeCore) {
+        if (useResident_ && lastBatchId == tiling_->batchsize - 1) {
+            ClearPadding(gmEnd, tiling_->t);
             gmEnd = tiling_->t;
         }
         LocalTensor<int32_t> mismatchNumLocal = rootCursor.Alloc<int32_t>(gmEnd - gmStart);
 
-        if (lastDecodeCore) {
-            ClearPadding(activeEnd_, gmEnd, rootCursor.Fork());
-        }
         int64_t curFullKvSeqLen = 0;
         int64_t curFullQSeqLen = 0;
 
@@ -1122,14 +1103,11 @@ private:
                     statusRow >= tiling_->residentRows ||
                     curFullKvSeqLen > tiling_->fullMaxBlockNum * tiling_->fullKvBlockSize) {
                     selKvActSeqLocal.SetValue(loopIdx, cumQSeqLen);
-                    ClearPadding(tOffset, cumQSeqLen, cursor.Fork());
+                    ClearPadding(tOffset, cumQSeqLen);
                     continue;
                 }
-                const int32_t prefix = PrepareDecodeTopK(statusRow, curFullKvSeqModify, tOffset, cumQSeqLen, cursor.Fork());
-                // Leading Resident-only queries already have their final attention indices.
-                tOffset += prefix;
-                curFullQSeqLen -= prefix;
-                PipeBarrier<PIPE_ALL>();
+                tOffset = PrepareDecodeTopK(statusRow, curFullKvSeqModify, tOffset, cumQSeqLen, cursor);
+                curFullQSeqLen = cumQSeqLen - tOffset;
             } else {
                 InitStageOneCopyMapping(cursor, tOffset,
                     (globalBatchId == tiling_->batchsize - 1) ? tiling_->t - tOffset : curFullQSeqLen);
@@ -1280,7 +1258,7 @@ private:
     int32_t RECORD_SHIFT_BITS = AscendC::AscendCUtils::GetBitSize(sizeof(int32_t))   // 32
                                 - RECORD_BIT_WIDTH;                                    // = 24
 
-    bool useResident_ = false;
+    const bool useResident_ = tiling_->attentionBlockStride != 0;
     int64_t activeEnd_ = 0;
     GlobalTensor<int32_t> logicalGm_;
     GlobalTensor<int32_t> residentGm_;
