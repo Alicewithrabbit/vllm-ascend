@@ -46,7 +46,7 @@ static bool CheckInputsNotNull(
     return true;
 }
 
-aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
+static aclnnStatus PrepareMatch(
     aclTensor* selectionKvBlockTable,
     aclTensor* selectionKvBlockStatus,
     aclTensor* selectionTopkIndices,
@@ -55,6 +55,8 @@ aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     const aclTensor* fullQActualSeq,
     int64_t selectionTopkBlockSize,
     int64_t kvBlockSize,
+    const aclTensor* logicalIndices, const aclTensor* residentTable, const aclTensor* requestState,
+    const aclTensor* rowEpochs, const aclTensor* validRows, int64_t attentionBlockStride,
     aclTensor* outSelectionKvActualSeq,
     aclTensor* outStageTwoCopyMapping,
     aclTensor* outStageTwoCopyCount,
@@ -74,6 +76,12 @@ aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     OP_CHECK(selectionTopkBlockSize > 0 && kvBlockSize > 0,
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "block sizes must be positive."), return ACLNN_ERR_PARAM_INVALID);
 
+    if (attentionBlockStride != 0) {
+        OP_CHECK(IsContiguous(selectionKvBlockStatus) && IsContiguous(selectionTopkIndices) &&
+            IsContiguous(fullKvActualSeq) && IsContiguous(fullQActualSeq) && IsContiguous(requestState) &&
+            IsContiguous(rowEpochs), OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Decode state, lengths and output must be dense."),
+            return ACLNN_ERR_PARAM_INVALID);
+    }
     UniqueExecutor uniqueExecutor = CREATE_EXECUTOR();
     aclOpExecutor* executorInst = uniqueExecutor.get();
     CHECK_RET(executorInst != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
@@ -82,7 +90,8 @@ aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     auto results = l0op::AvsgMatch(
         selectionKvBlockTable, selectionKvBlockStatus,
         selectionTopkIndices, fullKvBlockTable, fullKvActualSeq, fullQActualSeq,
-        selectionTopkBlockSize, kvBlockSize, executorInst);
+        selectionTopkBlockSize, kvBlockSize, logicalIndices, residentTable, requestState, rowEpochs, validRows,
+        attentionBlockStride, executorInst);
     CHECK_RET(results.outSelectionKvActualSeq != nullptr && results.stageTwoCopyMapping != nullptr &&
         results.stageTwoCopyCount != nullptr, ACLNN_ERR_INNER_NULLPTR);
 
@@ -98,6 +107,55 @@ aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     uniqueExecutor.ReleaseTo(executor);
 
     return ACLNN_SUCCESS;
+}
+
+aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
+    aclTensor* selectionKvBlockTable,
+    aclTensor* selectionKvBlockStatus,
+    aclTensor* selectionTopkIndices,
+    const aclTensor* fullKvBlockTable,
+    const aclTensor* fullKvActualSeq,
+    const aclTensor* fullQActualSeq,
+    int64_t selectionTopkBlockSize,
+    int64_t kvBlockSize,
+    aclTensor* outSelectionKvActualSeq,
+    aclTensor* outStageTwoCopyMapping,
+    aclTensor* outStageTwoCopyCount,
+    uint64_t* workspaceSize,
+    aclOpExecutor** executor)
+{
+    return PrepareMatch(selectionKvBlockTable, selectionKvBlockStatus, selectionTopkIndices, fullKvBlockTable,
+        fullKvActualSeq, fullQActualSeq, selectionTopkBlockSize, kvBlockSize, nullptr, nullptr, nullptr, nullptr,
+        nullptr, 0, outSelectionKvActualSeq, outStageTwoCopyMapping, outStageTwoCopyCount, workspaceSize, executor);
+}
+
+aclnnStatus aclnnAvsgMatchDecodeGetWorkspaceSize(
+    aclTensor* selectionKvBlockTable,
+    aclTensor* selectionKvBlockStatus,
+    aclTensor* selectionTopkIndices,
+    const aclTensor* fullKvBlockTable,
+    const aclTensor* fullKvActualSeq,
+    const aclTensor* fullQActualSeq,
+    const aclTensor* logicalIndices, const aclTensor* residentTable, const aclTensor* requestState,
+    const aclTensor* rowEpochs, const aclTensor* validRows, int64_t attentionBlockStride,
+    int64_t kvBlockSize,
+    aclTensor* queryEnds,
+    aclTensor* outStageTwoCopyMapping,
+    aclTensor* outStageTwoCopyCount,
+    uint64_t* workspaceSize,
+    aclOpExecutor** executor)
+{
+    CHECK_RET(logicalIndices && residentTable && requestState && rowEpochs && validRows, ACLNN_ERR_PARAM_NULLPTR);
+    CHECK_RET(attentionBlockStride >= kvBlockSize, ACLNN_ERR_PARAM_INVALID);
+    return PrepareMatch(selectionKvBlockTable, selectionKvBlockStatus, selectionTopkIndices, fullKvBlockTable,
+        fullKvActualSeq, fullQActualSeq, 1, kvBlockSize, logicalIndices, residentTable, requestState, rowEpochs,
+        validRows, attentionBlockStride, queryEnds, outStageTwoCopyMapping, outStageTwoCopyCount, workspaceSize, executor);
+}
+
+aclnnStatus aclnnAvsgMatchDecode(
+    void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream)
+{
+    return aclnnAvsgMatch(workspace, workspaceSize, executor, stream);
 }
 
 aclnnStatus aclnnAvsgMatch(

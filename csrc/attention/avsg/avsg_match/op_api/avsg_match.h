@@ -30,6 +30,8 @@ AvsgMatchOutputs AvsgMatch(
     const aclTensor* fullQActualSeq,
     int64_t selectionTopkBlockSize,
     int64_t kvBlockSize,
+    const aclTensor* logicalIndices, const aclTensor* residentTable, const aclTensor* requestState,
+    const aclTensor* rowEpochs, const aclTensor* validRows, int64_t attentionBlockStride,
     aclOpExecutor* executor);
 
 } // namespace l0op

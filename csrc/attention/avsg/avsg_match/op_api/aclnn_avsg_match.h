@@ -33,6 +33,27 @@ ACLNN_API aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     uint64_t* workspaceSize,
     aclOpExecutor** executor);
 
+// Decode writes packed physical TND indices into selectionTopkIndices. Copy destinations
+// remain page based. Each status row appends three tags plus the Hot and source page IDs.
+ACLNN_API aclnnStatus aclnnAvsgMatchDecodeGetWorkspaceSize(
+    aclTensor* selectionKvBlockTable,
+    aclTensor* selectionKvBlockStatus,
+    aclTensor* selectionTopkIndices,
+    const aclTensor* fullKvBlockTable,
+    const aclTensor* fullKvActualSeq,
+    const aclTensor* fullQActualSeq,
+    const aclTensor* logicalIndices, const aclTensor* residentTable, const aclTensor* requestState,
+    const aclTensor* rowEpochs, const aclTensor* validRows, int64_t attentionBlockStride,
+    int64_t kvBlockSize,
+    aclTensor* queryEnds,
+    aclTensor* outStageTwoCopyMapping,
+    aclTensor* outStageTwoCopyCount,
+    uint64_t* workspaceSize,
+    aclOpExecutor** executor);
+
+ACLNN_API aclnnStatus aclnnAvsgMatchDecode(
+    void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream);
+
 ACLNN_API aclnnStatus aclnnAvsgMatch(
     void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream);
 
