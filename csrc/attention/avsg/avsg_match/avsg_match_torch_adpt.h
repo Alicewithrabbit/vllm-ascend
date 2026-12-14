@@ -24,15 +24,16 @@ inline MatchOutputs match(const at::Tensor& table, const at::Tensor& status, con
     return outputs;
 }
 
-inline MatchOutputs match_decode(const at::Tensor& hot_table, const at::Tensor& status, const at::Tensor& selected,
+inline MatchOutputs match_resident(const at::Tensor& hot_table, const at::Tensor& status, const at::Tensor& selected,
     const at::Tensor& source_table, const at::Tensor& kv_lengths, const at::Tensor& query_ends,
     const at::Tensor& logical_indices, const at::Tensor& resident_table, const at::Tensor& request_state,
-    const at::Tensor& row_epochs, const at::Tensor& valid_rows, int64_t attention_block_stride, int64_t kv_block_size)
+    const at::Tensor& valid_rows, int64_t attention_block_stride, int64_t kv_block_size)
 {
     auto outputs = allocate_match_outputs(selected, kv_lengths);
-    EXEC_NPU_CMD(aclnnAvsgMatchDecode, hot_table, status, selected, source_table, kv_lengths, query_ends,
-        logical_indices, resident_table, request_state, row_epochs, valid_rows, attention_block_stride, kv_block_size,
-        std::get<0>(outputs), std::get<1>(outputs), std::get<2>(outputs));
+    constexpr int64_t selection_block_size = 1;
+    EXEC_NPU_CMD(aclnnAvsgMatchV2, hot_table, status, selected, source_table, kv_lengths, query_ends,
+        logical_indices, resident_table, request_state, valid_rows, selection_block_size, kv_block_size,
+        attention_block_stride, std::get<0>(outputs), std::get<1>(outputs), std::get<2>(outputs));
     return outputs;
 }
 

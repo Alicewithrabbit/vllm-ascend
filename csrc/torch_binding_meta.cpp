@@ -1688,7 +1688,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
 namespace {
 TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_avsg_match", &vllm_ascend::avsg::match_meta);
-    ops.impl("npu_avsg_match_decode", &vllm_ascend::avsg::match_decode_meta);
+    ops.impl("npu_avsg_match.resident", &vllm_ascend::avsg::match_resident_meta);
     ops.impl("npu_avsg_match_functional", &vllm_ascend::avsg::match_functional_meta);
     ops.impl("npu_avsg_copy", &vllm_ascend::avsg::copy_meta);
     ops.impl("npu_avsg_copy_functional", &vllm_ascend::avsg::copy_functional_meta);

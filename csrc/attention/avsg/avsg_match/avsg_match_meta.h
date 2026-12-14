@@ -36,9 +36,9 @@ inline MatchOutputs match_meta(const at::Tensor&, const at::Tensor&, const at::T
     return allocate_match_outputs(indices, kv_seq);
 }
 
-inline MatchOutputs match_decode_meta(const at::Tensor&, const at::Tensor&, const at::Tensor& selected,
+inline MatchOutputs match_resident_meta(const at::Tensor&, const at::Tensor&, const at::Tensor& selected,
     const at::Tensor&, const at::Tensor& kv_lengths, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-    const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t)
+    const at::Tensor&, const at::Tensor&, int64_t, int64_t)
 {
     return allocate_match_outputs(selected, kv_lengths);
 }

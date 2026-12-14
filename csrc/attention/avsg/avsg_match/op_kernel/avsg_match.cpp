@@ -18,7 +18,7 @@ using namespace AvsgMatchNs;
 extern "C" __global__ __aicore__ void avsg_match(
     GM_ADDR selection_kv_block_table, GM_ADDR selection_kv_block_status, GM_ADDR selection_topk_indices,
     GM_ADDR full_kv_block_table, GM_ADDR full_kv_actual_seq, GM_ADDR full_q_actual_seq,
-    GM_ADDR logical_indices, GM_ADDR resident_table, GM_ADDR request_state, GM_ADDR row_epochs, GM_ADDR valid_rows,
+    GM_ADDR logical_indices, GM_ADDR resident_table, GM_ADDR request_state, GM_ADDR valid_rows,
     GM_ADDR selection_kv_block_table_out, GM_ADDR selection_kv_block_status_out,
     GM_ADDR selection_kv_actual_seq, GM_ADDR stage_two_copy_mapping, GM_ADDR stage_two_copy_count,
     GM_ADDR selection_topk_indices_out, GM_ADDR workspace, GM_ADDR tiling)
@@ -41,7 +41,7 @@ extern "C" __global__ __aicore__ void avsg_match(
         op.Init(selection_kv_block_table, selection_kv_block_status, selection_topk_indices,
             full_kv_block_table, full_kv_actual_seq, full_q_actual_seq, selection_kv_actual_seq,
             stage_two_copy_mapping, stage_two_copy_count);
-        op.BindDecode(logical_indices, resident_table, request_state, row_epochs, valid_rows);
+        op.BindDecode(logical_indices, resident_table, request_state, valid_rows);
         op.Process();
     }
 }

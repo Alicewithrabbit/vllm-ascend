@@ -109,17 +109,17 @@ def test_avsg_meta(shape):
         assert new_rope.dtype == new_cache.dtype == torch.bfloat16
 
 
-def test_avsg_match_decode_meta():
+def test_avsg_resident_meta():
     with torch.device("meta"):
         rows, topk = 16, 128
         hot = torch.empty((4, 4), dtype=torch.int32)
-        status = torch.empty((4, 2 * 512 + 3 + 4 + 65), dtype=torch.int32)
+        status = torch.empty((4, 2 * 512), dtype=torch.int32)
         selected = torch.empty((rows, 1, topk), dtype=torch.int32)
         table = torch.empty((4, 65), dtype=torch.int32)
         seq = torch.empty(4, dtype=torch.int32)
         logical = torch.empty((rows, topk), dtype=torch.int32)
-        outputs = torch.ops._C_ascend.npu_avsg_match_decode(
-            hot, status, selected, table, seq, seq, logical, table, seq, seq, seq[:1], 536, BLOCK_SIZE
+        outputs = torch.ops._C_ascend.npu_avsg_match(
+            hot, status, selected, table, seq, seq, logical, table, seq, seq[:1], 536, BLOCK_SIZE
         )
         assert [t.shape for t in outputs] == [(4,), (rows, 1, topk, 2), (rows, 1)]
         assert all(t.is_meta and t.dtype == torch.int32 for t in outputs)
@@ -132,19 +132,18 @@ def test_avsg_decode_mtp_replay(pitch):
     rows, pages, cols = batch * queries, slots // block, 65
     options = {"device": "npu", "dtype": torch.int32}
     state = torch.tensor([2, 0, 1, -1], **options)
-    epoch = torch.zeros(batch, **options)
     valid = torch.tensor([12], **options)
     ends = torch.arange(queries, rows + 1, queries, **options)
     lengths = torch.full_like(ends, 132)
-    # Use row views with padding. Only the first two source columns are in use.
-    source = torch.ones((batch, cols + 3), **options)[:, :cols]
+    # Use padded row views with nonzero storage offsets. Only the first two source columns are in use.
+    source = torch.ones((batch, cols + 3), **options)[:, 1 : 1 + cols]
     source[:, :2] = torch.arange(1, 9, **options).view(batch, 2)
-    hot = torch.zeros((batch, pages + 1), **options)[:, :pages]
+    hot = torch.zeros((batch, pages + 1), **options)[:, 1 : 1 + pages]
     hot.copy_(torch.arange(1, batch * pages + 1, **options).view(batch, pages))
-    resident = torch.zeros((batch, cols + 1), **options)[:, :cols]
+    resident = torch.zeros((batch, cols + 1), **options)[:, 1 : 1 + cols]
     resident[2, 1] = batch * pages + 1
-    status = torch.full((batch, 2 * slots + 3 + pages + cols), -1, **options)
-    logical = torch.full((rows, topk + 7), -1, **options)[:, :topk]
+    status = torch.full((batch, 2 * slots), -1, **options)
+    logical = torch.full((rows, topk + 7), -1, **options)[:, 2 : 2 + topk]
     logical[:, :7] = torch.tensor([5, -1, 131, 17, 128, 5, 129], **options)
     selected = torch.empty((rows, 1, topk), **options)
     gen = torch.Generator().manual_seed(39)
@@ -154,8 +153,8 @@ def test_avsg_decode_mtp_replay(pitch):
     cache[-1].copy_(main[2])
 
     def step():
-        effective, mapping, counts = torch.ops._C_ascend.npu_avsg_match_decode(
-            hot, status, selected, source, lengths, ends, logical, resident, state, epoch, valid, pitch, block
+        effective, mapping, counts = torch.ops._C_ascend.npu_avsg_match.resident(
+            hot, status, selected, source, lengths, ends, logical, resident, state, valid, pitch, block
         )
         torch.ops._C_ascend.npu_avsg_copy(cache[:, :, :0], cache, main[:, :, :0], main, effective, mapping, counts)
         return effective, counts
@@ -196,15 +195,16 @@ def test_avsg_decode_mtp_replay(pitch):
     lengths.add_(1)
     main[4, 1].fill_(122)
     check()
-    # Reassign a page without changing the state ID, then reuse the same
-    # physical pages for a new request with a different epoch.
+    # Notify Match by resetting the two affected state rows before replacing
+    # a Source or Hot page. Batch rows 1 and 2 belong to states 0 and 1.
     lengths.add_(1)
+    status[:2].fill_(-1)
     source[1, 0] = 9
     hot[2, 0] = hot[3, 0]
     check()
     lengths.add_(1)
     main[9, 5].fill_(121)
-    epoch[1] += 1
+    status[0].fill_(-1)  # A new request reuses the same physical pages.
     check()
 
 
@@ -215,14 +215,13 @@ def test_avsg_decode_resident_eviction():
     opts = {"device": "npu", "dtype": torch.int32}
     src = torch.tensor([[3, 1, 5, 2, 4, 6]], **opts)
     hot = torch.tensor([[4, 2, 1, 3]], **opts)
-    status = torch.full((1, 2 * 512 + 3 + 4 + 6), -1, **opts)
+    status = torch.full((1, 2 * 512), -1, **opts)
     logical = torch.full((4, width), -1, **opts)
     logical[:, :10] = torch.tensor([2, 641, 129, -7, 278, 642, 278, 640, 643, 602], **opts)
     physical = torch.empty((4, 1, width), **opts)
     resident = torch.zeros_like(src)
     resident[0, 1] = 5
-    epoch = torch.zeros(1, **opts)
-    owner = torch.zeros_like(epoch)
+    owner = torch.zeros(1, **opts)
     length = torch.tensor([644], **opts)
     ends = torch.tensor([4], **opts)
     main = torch.randint(
@@ -232,8 +231,8 @@ def test_avsg_decode_resident_eviction():
     cache[5].copy_(main[1])
 
     def check():
-        result = torch.ops._C_ascend.npu_avsg_match_decode(
-            hot, status, physical, src, length, ends, logical, resident, owner, epoch, ends, pitch, block
+        result = torch.ops._C_ascend.npu_avsg_match.resident(
+            hot, status, physical, src, length, ends, logical, resident, owner, ends, pitch, block
         )
         torch.ops._C_ascend.npu_avsg_copy(cache[:, :, :0], cache, main[:, :, :0], main, *result)
         actual, reference = cache.cpu(), main.cpu()

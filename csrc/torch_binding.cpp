@@ -2937,11 +2937,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "Tensor full_q_actual_seq, *, int selection_topk_block_size=64, int kv_block_size=128) "
             "-> (Tensor, Tensor, Tensor)");
     ops.impl("npu_avsg_match", torch::kPrivateUse1, &vllm_ascend::avsg::match);
-    ops.def("npu_avsg_match_decode(Tensor hot_table, Tensor(a!) status, Tensor(b!) selected, Tensor source_table, "
+    ops.def("npu_avsg_match.resident(Tensor hot_table, Tensor(a!) status, Tensor(b!) selected, Tensor source_table, "
             "Tensor kv_lengths, Tensor query_ends, Tensor logical_indices, Tensor resident_table, Tensor request_state, "
-            "Tensor row_epochs, Tensor valid_rows, int attention_block_stride, int kv_block_size) "
+            "Tensor valid_rows, int attention_block_stride, int kv_block_size) "
             "-> (Tensor, Tensor, Tensor)");
-    ops.impl("npu_avsg_match_decode", torch::kPrivateUse1, &vllm_ascend::avsg::match_decode);
+    ops.impl("npu_avsg_match.resident", torch::kPrivateUse1, &vllm_ascend::avsg::match_resident);
     ops.def("npu_avsg_match_functional(Tensor selection_kv_block_table, Tensor selection_kv_block_status, "
             "Tensor selection_topk_indices, Tensor full_kv_block_table, Tensor full_kv_actual_seq, "
             "Tensor full_q_actual_seq, *, int selection_topk_block_size=64, int kv_block_size=128) "
