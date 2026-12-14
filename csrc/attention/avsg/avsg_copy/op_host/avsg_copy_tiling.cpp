@@ -161,6 +161,30 @@ ge::graphStatus AvsgCopyTiling::GetShapeAndDtypeInfo()
         }
     }
 
+    // A Hot page is packed internally, but adjacent pages may contain other layers.
+    auto pageStride = [blockSize](const gert::Stride* stride, int64_t width) -> int64_t {
+        if (width == 0 || stride == nullptr || stride->GetDimNum() == 0) {
+            return blockSize * width;
+        }
+        if (stride->GetDimNum() != 3) {
+            return -1;
+        }
+        const int64_t s0 = stride->GetStride(0);
+        const int64_t s1 = stride->GetStride(1);
+        const int64_t s2 = stride->GetStride(2);
+        if (s0 == 0 && s1 == 0 && s2 == 0) {
+            return blockSize * width;
+        }
+        if (s2 != 1 || s1 != width || s0 < blockSize * width) {
+            return -1;
+        }
+        return s0;
+    };
+    const auto dstKv = pageStride(context_->GetRequiredInputStride(SEL_KV_CACHE_IDX), selKvCacheShape.GetDim(2));
+    const auto dstRope = pageStride(context_->GetRequiredInputStride(SEL_K_ROPE_IDX), hasKRope ? ropeDim : 0);
+    OPS_ERR_IF(dstKv < 0 || dstRope < 0,
+        OPS_LOG_E(context_->GetNodeName(), "Hot pages require packed rows and non-overlapping page strides."),
+        return ge::GRAPH_FAILED);
     tilingData_.set_bshCapacity(bshCapacity);
     tilingData_.set_mappingEntriesPerBsh(mappingEntriesPerBsh);
     tilingData_.set_batchsize(fullQShape.GetDim(0));
@@ -174,6 +198,8 @@ ge::graphStatus AvsgCopyTiling::GetShapeAndDtypeInfo()
     tilingData_.set_fullKRopeStride0(ropeStride0);
     tilingData_.set_fullKRopeStride1(ropeStride1);
     tilingData_.set_hasKRope(hasKRope ? 1 : 0);
+    tilingData_.set_selKvPageStride(dstKv);
+    tilingData_.set_selRopePageStride(dstRope);
     return ge::GRAPH_SUCCESS;
 }
 

@@ -193,3 +193,27 @@ def test_avsg_multistep(dtype, block_size, max_seq_len, mode, offload):
             actual = gather_paged_kv(selected.cpu().float().numpy(), physical_table, slots, q_lengths, valid)
             expected = gather_paged_kv(full, full_table, original, q_lengths, valid)
             np.testing.assert_array_equal(actual, expected, err_msg=f"{name} mismatch at step {step}")
+
+
+def test_avsg_copy_strided_destinations():
+    # Each view starts inside its storage. Verify the gaps, prefix and suffix too.
+    src = torch.tensor([0, 128, 511, 258, 129])
+    dst = torch.tensor([511, 127, 128, 384, 256])
+    generator = torch.Generator().manual_seed(SEED)
+
+    def make_cache(width, pitch):
+        full = torch.randint(-2000, 2000, (4, BLOCK_SIZE, width), generator=generator).bfloat16()
+        expected = torch.full((5 + 3 * pitch + BLOCK_SIZE + 7, width), -1, dtype=full.dtype)
+        slab = expected.npu()
+        view = slab.as_strided(full.shape, (pitch * width, width, 1), 5 * width)
+        expected[5 + (dst // BLOCK_SIZE) * pitch + dst % BLOCK_SIZE] = full.flatten(0, 1)[src]
+        return view, full.npu(), slab, expected
+
+    rope, full_rope, rope_slab, expected_rope = make_cache(ROPE_DIM, 536)
+    cache, full_cache, kv_slab, expected_kv = make_cache(KV_DIM, 256)
+    pairs = torch.stack((src, dst), dim=1).int().view(1, 1, -1, 2).npu()
+    ends = torch.ones(1, device="npu", dtype=torch.int32)
+    counts = torch.full((1, 1), src.numel(), device="npu", dtype=torch.int32)
+    torch.ops._C_ascend.npu_avsg_copy(rope, cache, full_rope, full_cache, ends, pairs, counts)
+    assert torch.equal(rope_slab.cpu(), expected_rope)
+    assert torch.equal(kv_slab.cpu(), expected_kv)

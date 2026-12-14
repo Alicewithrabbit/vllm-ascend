@@ -85,6 +85,11 @@ Caches use `[blocks, kv_block_size, channels]` and a common FP16, BF16 or INT8 d
 Full and selection caches must agree on block size and on each corresponding channel
 width. RoPE supports up to 64 channels and KV up to 1024.
 
+Copy accepts interleaved destination pages. Rows within a page must be packed and
+pages must not overlap. KV and RoPE can have different page strides. A destination
+in the mapping is always a logical row. For example, with 128 rows per page,
+destination 391 writes page 3, row 7 in each view, preserving any gaps between pages.
+
 - `npu_avsg_match_functional` returns the three Match results followed by updated
   copies of the table, status and indices in that order.
 - `npu_avsg_copy_functional` returns updated RoPE and KV cache copies in that order.
