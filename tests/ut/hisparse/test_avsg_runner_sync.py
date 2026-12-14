@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import torch
 
-from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker, AVSGConnectorWorker
+from vllm_ascend.hisparse.worker import AVSGConnectorWorker
 
 
 def test_host_copy_reports_target_and_draft_writes_after_completion():
@@ -57,17 +57,18 @@ def test_host_copy_reports_target_and_draft_writes_after_completion():
         assert collect(api) is None
 
 
-def test_owner_epochs_change_only_for_reassigned_rows():
+def test_missing_admission_metadata_cannot_leave_a_stale_hit():
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    connector = object.__new__(HiSparseConnector)
     worker = object.__new__(AVSGConnectorWorker)
-    worker.owners = ()
-    worker.row_epochs = torch.zeros(16, dtype=torch.int32)
-    expected = worker.row_epochs.clone()
-    with patch.object(AscendHiSparseConnectorWorker, "start_step"):
-        for owners in (("a",), ("b",), ("b", "c", "d"), ("d", "c"), ("d", "c"), (), ()):
-            previous = worker.owners
-            worker.start_step(None, None, owners)
-            if not owners or owners != previous:
-                for i in range(len(expected)):
-                    if i >= len(owners) or i >= len(previous) or owners[i] != previous[i]:
-                        expected[i] += 1
-            assert torch.equal(worker.row_epochs, expected)
+    connector.connector_worker = worker
+    worker.status = torch.zeros((2, 4, 128), dtype=torch.int32)
+    with patch("vllm_ascend.hisparse.connector.CoreHiSparseConnector.start_load_kv"):
+        connector.start_load_kv(None)
+        assert (worker.status == 0).all()
+        connector.start_load_kv(None, request_state_indices=torch.tensor([2]))
+    assert (worker.status == -1).all()
+    worker.status.zero_()
+    worker.reset_admissions(NS(scheduled_new_reqs=[NS(req_id="other")]), ["a"])
+    assert (worker.status == -1).all()

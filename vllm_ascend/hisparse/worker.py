@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_ascend.hisparse.backend import initialize_worker_dma
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
@@ -78,24 +79,37 @@ class AVSGConnectorWorker(AscendHiSparseConnectorWorker):
 
     def _init_dma(self):
         super()._init_dma()
-        self.row_epochs = torch.zeros_like(self.request_state_indices)
-        self.owners = ()
+        # One dense Match table per index group, keyed by Core's stable state ID.
+        rows = self.request_state_indices
+        size = self.leader_runtimes[0].region_stride
+        self.status = rows.new_full((len(self.leader_runtimes), rows.numel(), 2 * size), -1)
+        groups = iter(self.status.unbind())
         for handle in self.cache_handles:
-            handle.runtime.cache_ops.bind(handle, self.row_epochs)
+            rt = handle.runtime
+            rt.cache_ops.bind(handle, next(groups) if rt.is_group_leader else None)
 
-    def start_step(self, metadata, request_state_indices, request_ids=None, num_tokens=0):
-        super().start_step(metadata, request_state_indices, request_ids, num_tokens)
-        ids, old = tuple(request_ids or ()), self.owners
-        if not ids or ids != old:
-            shared = min(len(ids), len(old))
-            changed = [i for i in range(self.row_epochs.numel()) if i >= shared or old[i] != ids[i]]
-            if changed:
-                self.row_epochs[changed] += 1
-            self.owners = ids
+    def reset_admissions(self, schedule, ids):
+        # V2 overwrites the page tables on admission or resume. Cached rows only append.
+        if schedule is None:
+            self.reset_hot_state()
+            return
+        if not schedule.scheduled_new_reqs:
+            return
+        new = {request.req_id for request in schedule.scheduled_new_reqs}
+        rows = [i for i, rid in enumerate(ids or ()) if rid in new]
+        if len(rows) != len(new):
+            self.reset_hot_state()
+            return
+        indices = async_tensor_h2d(rows, self.status.device, torch.long)
+        self.reset_hot_state(self.request_state_indices.index_select(0, indices))
 
     def invalidate_blocks(self, block_ids, request_state_indices):
-        # Match is keyed by logical token. The group checks both page tables before probing.
+        # Core reports new Source pages here, including ordinary extensions.
+        # Logical AVSG tags survive append. Replacement is handled at admission.
         pass
 
-    def reset_hot_state(self):
-        self.row_epochs.add_(1)
+    def reset_hot_state(self, states=None):
+        if states is None:
+            self.status.fill_(-1)
+        else:
+            self.status.index_fill_(1, states.long(), -1)

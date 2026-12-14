@@ -9,9 +9,12 @@ prefix hit and reclaim the same pages under memory pressure.
 
 Use a CANN revision that includes both
 [#1486, strided Copy](https://gitcode.com/cann/cann-recipes-infer/pull/1486) and
-[#1506, Match Decode](https://gitcode.com/cann/cann-recipes-infer/pull/1506).
+[#1506, Match with resident pages](https://gitcode.com/cann/cann-recipes-infer/pull/1506).
 Apply #1486 first, then #1506. Build and install `avsg_match`, `avsg_copy`,
 and the matching PyTorch extension together on the decode nodes.
+Use the extension that registers the `npu_avsg_match.resident` overload
+and the operator library that exports `aclnnAvsgMatchV2`. The connector
+binds this overload once per index group. The default Match API is unchanged.
 Source the installed vendor environment before starting
 the worker. AVSG loads the wheel's extension library directly. Avoid
 importing `custom_ops` in the worker startup script. Its package initializer
@@ -27,7 +30,7 @@ from vllm_ascend.hisparse.cache_ops import _load_avsg
 indexer = torch_npu.npu_quant_lightning_indexer
 _load_avsg()
 assert torch_npu.npu_quant_lightning_indexer is indexer
-print(torch.ops.custom.npu_avsg_match_decode)
+print(torch.ops.custom.npu_avsg_match.resident)
 print(torch.ops.custom.npu_avsg_copy)
 ```
 
@@ -52,7 +55,12 @@ NPU mapping of the same shared memory.
 
 One Match per indexer group filters future tokens, resolves Resident and
 Hot addresses, and packs valid rows in TopK order. The group keeps its
-own hash state and invalidates it on request reassignment or page reuse.
+own hash with two int32 words per logical Hot slot. Core maps a batch row
+to a stable request state. The connector clears that state across groups
+on admission or resume, including reuse of the same ID and pages. Batch
+reordering and appending pages preserve hits. A runner that replaces live
+pages without preserving their contents must clear the affected state
+before replay.
 Only nonresident misses require a Host read. Each layer runs one strided
 Copy on the existing prefetch stream, then native C8 sparse attention
 reads the physical rows. Padded graph queries are excluded from both Copy

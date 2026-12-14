@@ -13,6 +13,7 @@ import torch
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse import worker as adapter
 from vllm_ascend.hisparse.cache_ops import AVSGOps
+from vllm_ascend.hisparse.connector import HiSparseConnector
 from vllm_ascend.hisparse.host_pool import avsg_enabled
 
 
@@ -47,17 +48,28 @@ def test_avsg_enabled_defaults_false_and_reads_connector_config():
     assert not avsg_enabled(cfg_conn)
 
 
-def test_core_worker_keeps_step_lifecycle_and_marks_reused_row():
+def test_admission_resets_only_the_reused_state_across_all_groups():
+    connector = object.__new__(HiSparseConnector)
     worker = object.__new__(adapter.AVSGConnectorWorker)
-    worker.row_epochs = torch.zeros(3, dtype=torch.int32)
-    worker.owners = ()
-    with patch.object(adapter.AscendHiSparseConnectorWorker, "start_step") as parent:
-        for ids in (["a", "b"], ["a", "b"], ["a", "d"], ["d", "a"]):
-            worker.start_step(None, None, ids, 8)
-        assert parent.call_count == 4
-        assert worker.row_epochs[:2].tolist() == [2, 3]
-        worker.reset_hot_state()
-        assert worker.row_epochs[:2].tolist() == [3, 4]
+    connector.connector_worker = worker
+    worker.status = torch.arange(3 * 4 * 512, dtype=torch.int32).reshape(3, 4, 512)
+    expected = worker.status.clone()
+
+    def load(ids, states, new):
+        worker.request_state_indices = torch.tensor(states, dtype=torch.int32)
+        scheduled = NS(scheduled_new_reqs=[NS(req_id=rid) for rid in new])
+        with patch("vllm_ascend.hisparse.connector.CoreHiSparseConnector.start_load_kv"):
+            connector.start_load_kv(None, scheduler_output=scheduled, request_ids=ids)
+
+    load(["b", "a"], [3, 1], [])
+    load(["a", "b"], [1, 3], [])
+    assert torch.equal(worker.status, expected)
+    # A resumed request can reuse the very same ID, state index and pages.
+    load(["a", "b"], [1, 3], ["b"])
+    expected[:, 3].fill_(-1)
+    assert torch.equal(worker.status, expected)
+    worker.reset_hot_state()
+    assert (worker.status == -1).all()
     assert worker.finish_forward.__func__ == adapter.AscendHiSparseConnectorWorker.finish_forward
 
 
@@ -65,7 +77,7 @@ def test_prefetch_copies_use_one_plan_and_current_slab():
     def ids(*shape):
         return torch.ones(shape, dtype=torch.int32)
 
-    group = NS(row_epochs=ids(1), status=ids(1, 47))
+    group = NS(status=ids(4, 32))
     ops = [AVSGOps(None, group, attention_block_stride=16) for _ in range(2)]
     owners = [torch.zeros(4, 4, 1) for _ in ops]
     slabs = [torch.zeros(4, 4, 1) for _ in ops]
@@ -83,20 +95,21 @@ def test_prefetch_copies_use_one_plan_and_current_slab():
         attention_indices=ids(1, 8),
     )
     ops[0].decode_lengths = (ids(1) * 4, ids(1), 1)
-    opset = NS(npu_avsg_match_decode=Mock(return_value=(ids(1), object(), ids(1))), npu_avsg_copy=Mock())
+    group.match = Mock(return_value=(ids(1), object(), ids(1)))
+    opset = NS(npu_avsg_copy=Mock())
     with patch.object(torch.ops, "custom", opset):
         ops[0]._resolve(group, args)
         for op, source, slab in zip(ops, owners, slabs, strict=True):
             op.source, op.empty_source = source, source[:, :, :0]
             op.hisparse_gather_compact(None, slab, None, None, None)
     assert group.query_end.data_ptr() == group.step[0][-1:].data_ptr()
-    opset.npu_avsg_match_decode.assert_called_once()
-    inputs = opset.npu_avsg_match_decode.call_args.args
+    group.match.assert_called_once()
+    inputs = group.match.call_args.args
     assert inputs[2].data_ptr() == args["attention_indices"].data_ptr()
     assert inputs[2].shape == (1, 1, 8)
     assert inputs[6] is args["global_indices"] and inputs[7] is args["resident_block_table"]
-    assert inputs[8] is args["request_state_indices"] and inputs[9] is group.row_epochs
-    assert inputs[10] is args["num_valid_rows"] and inputs[-2:] == (16, 4)
+    assert inputs[1] is group.status and inputs[8] is args["request_state_indices"]
+    assert inputs[9] is args["num_valid_rows"] and inputs[-2:] == (16, 4)
     assert opset.npu_avsg_copy.call_count == 2
     for i, call in enumerate(opset.npu_avsg_copy.call_args_list):
         assert call.args[1] is slabs[i] and call.args[3] is owners[i] and call.args[4:] == group.step
@@ -112,7 +125,7 @@ def test_bind_rollback_and_replacement_with_interleaved_hot():
     old = torch.zeros((10 * 128, 656), dtype=torch.int8)
     new = torch.ones_like(old)
     table = torch.ones((2, 4), dtype=torch.int32)
-    epoch = table.new_zeros(2)
+    status = table.new_full((2, 1024), -1)
     rt = NS(
         kv_dtype=torch.int8,
         hot=NS(cache=hot, block_size=128),
@@ -125,7 +138,7 @@ def test_bind_rollback_and_replacement_with_interleaved_hot():
     )
     handle = NS(runtime=rt, source_block_table=table.new_ones((2, 6)))
     with (
-        patch.object(torch.ops, "custom", NS(npu_avsg_match_decode=Mock(), npu_avsg_copy=Mock())),
+        patch.object(torch.ops, "custom", NS(npu_avsg_match=NS(resident=Mock()), npu_avsg_copy=Mock())),
         patch.object(
             avsg.torch_npu._C,
             "_construct_storage_from_data_pointer",
@@ -133,16 +146,18 @@ def test_bind_rollback_and_replacement_with_interleaved_hot():
         ),
     ):
         with pytest.raises(RuntimeError, match="registration"):
-            ops.bind(handle, epoch)
+            ops.bind(handle, status)
         assert not hasattr(ops, "source")
-        ops.bind(handle, epoch)
+        ops.bind(handle, status)
+        assert g.match is torch.ops.custom.npu_avsg_match.resident
         assert ops.source.data_ptr() == old.data_ptr()
         g.status.zero_()
         rt.host_cache = new
-        ops.bind(handle, epoch)
+        ops.bind(handle, torch.full_like(status, -1))
+        assert g.status.data_ptr() != status.data_ptr()
         assert ops.source.data_ptr() == new.data_ptr()
         assert (g.status == -1).all()
-        assert g.status.shape == (2, 2 * rt.region_stride + 3 + 4 + 6)
+        assert g.status.shape == (2, 2 * rt.region_stride)
 
 
 @pytest.mark.parametrize(
@@ -224,22 +239,22 @@ def test_load_extension_preserves_native_bindings(tmp_path, monkeypatch):
 
     def install(path):
         assert path == str(ext)
-        packet.npu_avsg_match_decode = Mock()
+        packet.npu_avsg_match = NS(resident=Mock())
         packet.npu_avsg_copy = Mock()
 
     with (
         patch.object(torch.ops, "custom", packet),
         patch.object(torch.ops, "load_library", side_effect=install) as loader,
     ):
-        cache_ops._load_avsg()
-        cache_ops._load_avsg()
+        assert cache_ops._load_avsg() is packet.npu_avsg_match.resident
+        assert cache_ops._load_avsg() is packet.npu_avsg_match.resident
         loader.assert_called_once_with(str(ext))
 
 
 def test_reject_old_avsg_extension():
     with (
-        patch.object(torch.ops, "custom", NS(npu_avsg_copy=Mock(), npu_avsg_match=Mock())),
+        patch.object(torch.ops, "custom", NS(npu_avsg_copy=Mock(), npu_avsg_match=NS(default=Mock()))),
         patch.object(cache_ops, "find_spec", return_value=None),
-        pytest.raises(RuntimeError, match="Match Decode"),
+        pytest.raises(RuntimeError, match="npu_avsg_match.resident"),
     ):
         cache_ops._load_avsg()

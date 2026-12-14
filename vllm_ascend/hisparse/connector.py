@@ -20,3 +20,8 @@ class HiSparseConnector(CoreHiSparseConnector):
         self.connector_scheduler = None
         cls = AVSGConnectorWorker if avsg_enabled(vllm_config) else AscendHiSparseConnectorWorker
         self.connector_worker = cls(vllm_config, kv_cache_config)
+
+    def start_load_kv(self, forward_context, **kwargs):
+        super().start_load_kv(forward_context, **kwargs)
+        if kwargs and isinstance(self.connector_worker, AVSGConnectorWorker):
+            self.connector_worker.reset_admissions(kwargs.get("scheduler_output"), kwargs.get("request_ids"))

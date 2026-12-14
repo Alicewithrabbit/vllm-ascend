@@ -462,14 +462,16 @@ class HiSparseNPUOps:
 
 
 def _load_avsg():
-    if not hasattr(torch.ops.custom, "npu_avsg_match_decode"):
+    if not hasattr(torch.ops.custom, "npu_avsg_match"):
         # custom_ops.__init__ replaces torch_npu's native indexer. Register only the library.
         pkg = find_spec("custom_ops")
         lib = pkg and PathFinder.find_spec("custom_ops.custom_ops_lib", pkg.submodule_search_locations)
         if lib and lib.origin:
             torch.ops.load_library(lib.origin)
-    if not all(hasattr(torch.ops.custom, op) for op in ("npu_avsg_match_decode", "npu_avsg_copy")):
-        raise RuntimeError("Install the CANN AVSG Match Decode and strided Copy extension")
+    match = getattr(torch.ops.custom, "npu_avsg_match", None)
+    if not hasattr(match, "resident") or not hasattr(torch.ops.custom, "npu_avsg_copy"):
+        raise RuntimeError("Install the CANN npu_avsg_match.resident and strided Copy extension")
+    return match.resident
 
 
 class AVSGOps(HiSparseNPUOps):
@@ -477,7 +479,7 @@ class AVSGOps(HiSparseNPUOps):
 
     uses_avsg = True
 
-    def bind(self, handle, epochs):
+    def bind(self, handle, status):
         rt = handle.runtime
         if rt.kv_dtype != torch.int8 or self.attention_block_stride is None:
             raise ValueError("AVSG requires packed INT8 C8")
@@ -490,11 +492,10 @@ class AVSGOps(HiSparseNPUOps):
                 raise ValueError("AVSG requires TopK aligned to 64 and <= 2048, MTP0-3")
             if cap > 8192 or cap & (cap - 1) or cap % k or cap != rt.hot_block_table.size(1) * page:
                 raise ValueError("AVSG requires power-of-two Hot capacity <= 8192, divisible by TopK and page size")
-            _load_avsg()
-            # Two hash words per slot followed by the request tags and both page snapshots.
-            cols = handle.source_block_table.size(1) + rt.hot_block_table.size(1)
-            g.status = epochs.new_full((rt.max_num_reqs, 2 * cap + 3 + cols), -1)
-            g.row_epochs = epochs
+            g.match = _load_avsg()
+            if status.shape != (rt.max_num_reqs, 2 * cap):
+                raise ValueError("AVSG requires one pair of hash words per logical Hot slot")
+            g.status = status
         pages = rt.host_cache.view(-1, page, rt.row_width)
         reg = self.host_mapping
         storage = torch_npu._C._construct_storage_from_data_pointer(reg.address_of(pages), reg.device, pages.nbytes)
@@ -506,9 +507,9 @@ class AVSGOps(HiSparseNPUOps):
         if arguments["valid_counts"] is not None or page != arguments["resident_block_size"]:
             raise ValueError("AVSG C8 expects one common page size and mapped attention indices")
         lengths, ends, n = self.decode_lengths
-        group.step = torch.ops.custom.npu_avsg_match_decode(
+        group.step = group.match(
             arguments["hot_block_table"][:n],
-            group.status[:n],
+            group.status,
             arguments["attention_indices"].unsqueeze(1),
             arguments["source_block_table"][:n],
             lengths[:n],
@@ -516,7 +517,6 @@ class AVSGOps(HiSparseNPUOps):
             arguments["global_indices"],
             arguments["resident_block_table"],
             arguments["request_state_indices"],
-            group.row_epochs,
             arguments["num_valid_rows"],
             self.attention_block_stride,
             page,
@@ -529,7 +529,7 @@ class AVSGOps(HiSparseNPUOps):
         )
 
     def hisparse_invalidate_written_slots(self, *args):
-        # Written rows live in Resident and never enter Match. Rewinds reset the affected row.
+        # Current writes are Resident. Match discards speculative tags before reuse.
         pass
 
 

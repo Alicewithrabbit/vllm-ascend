@@ -13,11 +13,11 @@ from vllm_ascend.hisparse.worker import AVSGConnectorWorker
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
 @pytest.mark.parametrize("replay", [False, True], ids=["eager", "graph"])
 def test_capture_reset_survives_small_then_large_batch(replay):
-    if not hasattr(torch.ops.custom, "npu_avsg_match_decode") and avsg.find_spec("custom_ops") is None:
+    if not hasattr(torch.ops.custom, "npu_avsg_match") and avsg.find_spec("custom_ops") is None:
         pytest.skip("requires the CANN AVSG decode extension")
     indexer = torch_npu.npu_quant_lightning_indexer
     sfa = torch_npu.npu_kv_quant_sparse_flash_attention
-    avsg._load_avsg()
+    match = avsg._load_avsg()
     assert torch_npu.npu_quant_lightning_indexer is indexer
     assert torch_npu.npu_kv_quant_sparse_flash_attention is sfa
 
@@ -26,8 +26,9 @@ def test_capture_reset_survives_small_then_large_batch(replay):
     source = torch.arange(size * pages, dtype=torch.int32, device="npu").view(size, pages) + 1
     hot = source + size * pages
     worker = object.__new__(AVSGConnectorWorker)
-    worker.row_epochs = torch.zeros_like(states)
-    group = NS(row_epochs=worker.row_epochs, status=states.new_full((size, 2 * page * pages + 3 + 2 * pages), -1))
+    worker.request_state_indices = states
+    worker.status = states.new_full((2, size, 2 * page * pages), -1)
+    group = NS(status=worker.status[1], match=match)
     ops = avsg.AVSGOps(None, group, attention_block_stride=536)
     topk = states.new_full((size, width), -1)
     topk[:, 0] = 0
@@ -85,7 +86,9 @@ def test_capture_reset_survives_small_then_large_batch(replay):
     lengths.add_(1)
     source[1, 0] += 100
     hot[2, 0] += 900
-    worker.row_epochs[3] += 1
+    worker.reset_admissions(
+        NS(scheduled_new_reqs=[NS(req_id=str(i)) for i in (1, 2, 3)]), [str(i) for i in range(size)]
+    )
     states[4] = -1
     source[5, -1] += 1  # Extending an unused suffix cannot invalidate a hit.
     if replay:
@@ -96,6 +99,7 @@ def test_capture_reset_survives_small_then_large_batch(replay):
     assert misses.tolist() == [0, 1, 1, 1, 0, 0, 0, 0]
     assert (selected[4] == -1).all()
     states[4] = 4
+    worker.reset_hot_state(states[4:5])
     lengths.add_(1)
     if replay:
         graphs[size].replay()
@@ -103,3 +107,16 @@ def test_capture_reset_survives_small_then_large_batch(replay):
     else:
         misses = step(size)
     assert misses.tolist() == [0, 0, 0, 0, 1, 0, 0, 0]
+
+    # Batch compaction retains the two high-numbered states and their Hot data.
+    states[:2].copy_(states.new_tensor([7, 5]))
+    source[:2].copy_(source[[7, 5]])
+    hot[:2].copy_(hot[[7, 5]])
+    lengths.add_(1)
+    if replay:
+        graphs[2].replay()
+        misses = counts[2]
+    else:
+        misses = step(2)
+    assert misses.tolist() == [0, 0]
+    assert torch.equal(selected[:2, 0], hot[:2, 0] * 536)
