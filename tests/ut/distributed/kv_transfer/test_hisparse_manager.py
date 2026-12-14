@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
+from vllm_ascend.device import device_config
 from vllm_ascend.hisparse import host_pool
 
 
@@ -81,6 +82,12 @@ def test_registered_connector_factory_does_not_replace_core_methods(monkeypatch)
     ) == before
 
 
+@pytest.fixture
+def memfabric_device(monkeypatch):
+    monkeypatch.setattr(device_config, "get_ascend_device_type", lambda: device_config.AscendDeviceType.A3)
+
+
+@pytest.mark.usefixtures("memfabric_device")
 @pytest.mark.parametrize("tp_size,rank", [(1, 0), (2, 0), (2, 1)])
 def test_manager_shared_source_retains_one_backing(monkeypatch, tp_size, rank):
     import vllm.distributed as distributed
@@ -130,6 +137,7 @@ def test_existing_private_allocator_does_not_replace_core_shared_allocator(monke
         ("ascendstore_memfabric", 2, False),
     ],
 )
+@pytest.mark.usefixtures("memfabric_device")
 def test_core_pool_plan_selects_memfabric_allocator(
     monkeypatch, config, core_hisparse_backend, connector, tp_size, shared
 ):
