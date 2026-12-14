@@ -17,6 +17,7 @@ import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from ctypes import c_void_p
 from functools import wraps
 from glob import glob
 from threading import Lock
@@ -46,7 +47,7 @@ def _fault_tp_host_pages(view, nbytes: int, rank: int, tp_size: int) -> None:
     domain_cpus = [
         min(local)
         for node in sorted(glob("/sys/devices/system/node/node[0-9]*"))
-        if (local := allowed.intersection(int(n[3:]) for n in os.listdir(node) if n.startswith("cpu") and n[3:].isdigit()))
+        if (local := allowed & {int(n[3:]) for n in os.listdir(node) if n.startswith("cpu") and n[3:].isdigit()})
     ]
     page_bytes = 2 << 20
     with ExitStack() as pin:
@@ -65,7 +66,7 @@ class A2SharedHostRegion:
 
         leader = group is None or group.rank_in_group == 0
         pool_size = triton.cdiv(size, 1024**3) * 1024**3
-        with ExitStack() as cleanup:
+        with ExitStack() as cleanup, ExitStack() as rollback:
             path = error = None
             if leader:
                 try:
@@ -97,16 +98,14 @@ class A2SharedHostRegion:
             try:
                 if error is not None:
                     raise RuntimeError(error)
-                compute_addr = ctypes.addressof(ctypes.c_char.from_buffer(compute))
+                compute_addr = ctypes.cast(ctypes.pointer(ctypes.c_char.from_buffer(compute)), ctypes.c_void_p)
                 acl = ctypes.CDLL("libascendcl.so")
                 acl.aclrtHostRegisterV2.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32]
                 acl.aclrtHostUnregister.argtypes = [ctypes.c_void_p]
-                acl.aclrtHostGetDevicePointer.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32]
+                acl.aclrtHostGetDevicePointer.argtypes = [c_void_p, ctypes.POINTER(c_void_p), ctypes.c_uint32]
                 if status := acl.aclrtHostRegisterV2(compute_addr, pool_size, _ACL_HOST_REGISTER_A2_PD):
                     raise RuntimeError(f"aclrtHostRegisterV2 returned {status}")
-                cleanup.callback(
-                    lambda v=compute: acl.aclrtHostUnregister(ctypes.addressof(ctypes.c_char.from_buffer(v)))
-                )
+                rollback.callback(acl.aclrtHostUnregister, compute_addr)
                 dva = ctypes.c_void_p()
                 if (status := acl.aclrtHostGetDevicePointer(compute_addr, ctypes.byref(dva), 0)) or not dva.value:
                     raise RuntimeError(f"aclrtHostGetDevicePointer returned {status}, DVA={dva.value}")
@@ -122,7 +121,8 @@ class A2SharedHostRegion:
                     raise RuntimeError(f"A2 HiSparse Host mapping failed: {error or 'on another TP rank'}")
             elif error is not None:
                 raise RuntimeError(f"A2 HiSparse Host mapping failed: {error}")
-            mapping._memfabric_cleanup = cleanup.pop_all()
+            mapping._lib, mapping._registered_addr = acl, compute_addr
+            rollback.pop_all()
             owner._hisparse_registration = mapping
             self.base_tensor = owner
             _shared_owners.append(owner)
@@ -328,9 +328,10 @@ class MappedHostTensor:
         if self._memfabric_cleanup is not None:
             self._memfabric_cleanup.close()
         elif self._lib is not None:
-            status = self._lib.aclrtHostUnregister(self.host_address)
+            status = self._lib.aclrtHostUnregister(getattr(self, "_registered_addr", self.host_address))
             if status:
                 raise RuntimeError(f"aclrtHostUnregister for HiSparse failed: {status}")
+            self._registered_addr = None
         self.closed = True
 
 
