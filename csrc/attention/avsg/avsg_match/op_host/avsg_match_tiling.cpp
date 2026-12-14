@@ -364,7 +364,7 @@ ge::graphStatus AvsgMatchTiling::DoOpTiling()
     OPS_ERR_IF(topkUb + statusUb + seqUb + scratch >= ubSize_,
         OPS_LOG_E(context_->GetNodeName(), "StageOne UB is insufficient."), return ge::GRAPH_FAILED);
     context_->SetBlockDim(bsCoreNum);
-    tilingKey_ = tilingData_.get_attentionBlockStride() != 0 ? 1 : 0;
+    tilingKey_ = 0;
     return ge::GRAPH_SUCCESS;
 }
 

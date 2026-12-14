@@ -30,18 +30,10 @@ extern "C" __global__ __aicore__ void avsg_match(
     TPipe pipe;
     GET_TILING_DATA(tilingData, tiling);
 
-    if (TILING_KEY_IS(0)) {
-        AvsgMatchSplitBsReuseVec<false> op(&pipe, &tilingData);
-        op.Init(selection_kv_block_table, selection_kv_block_status, selection_topk_indices,
-            full_kv_block_table, full_kv_actual_seq, full_q_actual_seq, selection_kv_actual_seq,
-            stage_two_copy_mapping, stage_two_copy_count);
-        op.Process();
-    } else if (TILING_KEY_IS(1)) {
-        AvsgMatchSplitBsReuseVec<true> op(&pipe, &tilingData);
-        op.Init(selection_kv_block_table, selection_kv_block_status, selection_topk_indices,
-            full_kv_block_table, full_kv_actual_seq, full_q_actual_seq, selection_kv_actual_seq,
-            stage_two_copy_mapping, stage_two_copy_count);
-        op.BindDecode(logical_indices, resident_table, request_state, valid_rows);
-        op.Process();
-    }
+    AvsgMatchSplitBsReuseVec op(&pipe, &tilingData);
+    op.Init(selection_kv_block_table, selection_kv_block_status, selection_topk_indices,
+        full_kv_block_table, full_kv_actual_seq, full_q_actual_seq, selection_kv_actual_seq,
+        stage_two_copy_mapping, stage_two_copy_count);
+    op.BindResident(logical_indices, resident_table, request_state, valid_rows);
+    op.Process();
 }

@@ -70,7 +70,6 @@ private:
     }
 };
 
-template <bool Decode>
 class AvsgMatchSplitBsReuseVec
 {
 public:
@@ -133,12 +132,13 @@ public:
         fullKvBlockTableGm_.SetGlobalBuffer((__gm__ int32_t*)full_kv_block_table);
     }
 
-    __aicore__ inline void BindDecode(GM_ADDR logical, GM_ADDR resident, GM_ADDR state,
+    __aicore__ inline void BindResident(GM_ADDR logical, GM_ADDR resident, GM_ADDR state,
         GM_ADDR valid)
     {
-        if (blkIdx_ >= tiling_->stageOneUsedCoreNum) {
+        if (tiling_->attentionBlockStride == 0 || blkIdx_ >= tiling_->stageOneUsedCoreNum) {
             return;
         }
+        useResident_ = true;
         logicalGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(logical));
         residentGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(resident));
         stateGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(state));
@@ -347,7 +347,7 @@ private:
 
     __aicore__ inline int64_t GetActualQSeqLen(int64_t bsIdx)
     {
-        if constexpr (Decode) {
+        if (useResident_) {
             int64_t end = fullQActualSeqGm_.GetValue(bsIdx);
             end = end < 0 ? 0 : end;
             return end < activeEnd_ ? end : activeEnd_;
@@ -623,12 +623,12 @@ private:
         // GetMissMatchMask
         AscendC::Not(result.template ReinterpretCast<uint16_t>(), matchMask.template ReinterpretCast<uint16_t>(), totalNum/AscendC::AscendCUtils::GetBitSize(sizeof(uint16_t)));
         AscendC::PipeBarrier<PIPE_V>();
-        if constexpr (Decode) {
+        if (useResident_) {
             // Stored token IDs never match a Resident tag. Exclude the tag from insertion only.
             AscendC::Maxs(tmpBuf, selTopKIdLocal, INVALID_SLOT, totalNum);
             PipeBarrier<PIPE_V>();
         }
-        IgnoreInvalidTopk(result, Decode ? tmpBuf : selTopKIdLocal, cursor.Fork(), totalNum);
+        IgnoreInvalidTopk(result, useResident_ ? tmpBuf : selTopKIdLocal, cursor.Fork(), totalNum);
         PipeBarrier<PIPE_ALL>();
         AscendC::CreateVecIndex(tmpBuf, 0, totalNum);
         PipeBarrier<PIPE_V>();
@@ -1092,7 +1092,7 @@ private:
         int32_t lastBatchId = firstBatchId + stageOneLoopNum_ - 1;
         int64_t gmStart = (firstBatchId == 0) ? 0 : GetActualQSeqLen(firstBatchId - 1) * tiling_->headnum;
         int64_t gmEnd = GetActualQSeqLen(lastBatchId) * tiling_->headnum;
-        const bool lastDecodeCore = Decode && lastBatchId == tiling_->batchsize - 1;
+        const bool lastDecodeCore = useResident_ && lastBatchId == tiling_->batchsize - 1;
         if (lastDecodeCore) {
             gmEnd = tiling_->t;
         }
@@ -1116,8 +1116,8 @@ private:
 
             TempBufferCursor cursor = rootCursor.Fork(); // 每个batch重新创建cursor
 
-            const int32_t statusRow = Decode ? stateGm_.GetValue(globalBatchId) : globalBatchId;
-            if constexpr (Decode) {
+            const int32_t statusRow = useResident_ ? stateGm_.GetValue(globalBatchId) : globalBatchId;
+            if (useResident_) {
                 if (curFullQSeqLen <= 0 || curFullKvSeqModify < 0 || statusRow < 0 ||
                     statusRow >= tiling_->residentRows ||
                     curFullKvSeqLen > tiling_->fullMaxBlockNum * tiling_->fullKvBlockSize) {
@@ -1180,7 +1180,7 @@ private:
                     SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
                     mismatchNumLocal.SetValue(globalIndex - gmStart, static_cast<int32_t>(mismatchNum));
                     SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
-                    if constexpr (Decode) {
+                    if (useResident_) {
                         MapRows<false>(selTopKIdLocal, localSelBlkTable, tiling_->selMaxBlockNum, cursor.Fork());
                         SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
                     }
@@ -1189,7 +1189,7 @@ private:
                     selTopKIdxQue_.FreeTensor(selTopKIdLocal);
                 }
             }
-            selKvActSeqLocal.SetValue(loopIdx, Decode ? cumQSeqLen : reusedNum);
+            selKvActSeqLocal.SetValue(loopIdx, useResident_ ? cumQSeqLen : reusedNum);
             clearMtpToken(statusLocal, curFullKvSeqModify+1, cursor.Fork(), tiling_->statesize);
             SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
             CopyOutState(statusRow, statusLocal);
@@ -1280,6 +1280,7 @@ private:
     int32_t RECORD_SHIFT_BITS = AscendC::AscendCUtils::GetBitSize(sizeof(int32_t))   // 32
                                 - RECORD_BIT_WIDTH;                                    // = 24
 
+    bool useResident_ = false;
     int64_t activeEnd_ = 0;
     GlobalTensor<int32_t> logicalGm_;
     GlobalTensor<int32_t> residentGm_;
