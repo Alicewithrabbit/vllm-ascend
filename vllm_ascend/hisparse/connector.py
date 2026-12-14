@@ -5,7 +5,8 @@
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector as CoreHiSparseConnector
 
-from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+from vllm_ascend.hisparse.host_pool import avsg_enabled
+from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker, AVSGConnectorWorker
 
 
 class HiSparseConnector(CoreHiSparseConnector):
@@ -17,4 +18,5 @@ class HiSparseConnector(CoreHiSparseConnector):
         if kv_cache_config.hisparse_host_num_blocks is None:
             raise ValueError("HiSparseConnector requires a HiSparse host pool")
         self.connector_scheduler = None
-        self.connector_worker = AscendHiSparseConnectorWorker(vllm_config, kv_cache_config)
+        cls = AVSGConnectorWorker if avsg_enabled(vllm_config) else AscendHiSparseConnectorWorker
+        self.connector_worker = cls(vllm_config, kv_cache_config)

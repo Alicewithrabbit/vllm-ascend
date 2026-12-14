@@ -9,7 +9,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _cor
 
 from vllm_ascend.hisparse.backend import initialize_worker_dma
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
-from vllm_ascend.utils import vllm_version_is
 
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
@@ -24,14 +23,13 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         *,
         shared_host_region=None,
         is_host_writer=True,
-        host_leader_rank=0,
+        **core_kwargs,
     ):
         pool = cache_handles[0].runtime.host_pool
         manager = None
         if shared_host_region is not None or uses_memfabric_pd(pool.vllm_config.kv_transfer_config):
             manager = AscendHiSparseOffloadManager.from_host_pool(pool)
             is_host_writer = manager.is_host_writer
-        host_leader_kwargs = {} if vllm_version_is("0.34.0") else {"host_leader_rank": host_leader_rank}
         super().initialize(
             cache_handles,
             cache_layer_names,
@@ -41,7 +39,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             pinned_host_pools,
             shared_host_region=None,
             is_host_writer=is_host_writer,
-            **host_leader_kwargs,
+            **core_kwargs,
         )
         self.cache_layer_names = tuple(cache_layer_names)
         self.shared_host_region = manager.shared_region if manager is not None else None
@@ -73,3 +71,31 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             # All ranks must observe TP0's completed local Host writes before reading Source.
             torch.accelerator.current_stream().wait_event(self.host_write_event)
             _core.get_tp_group().broadcast(self._host_write_sync, src=0)
+
+
+class AVSGConnectorWorker(AscendHiSparseConnectorWorker):
+    """Keep Core's restore, writeback and completion events. Only Match owns the Hot tags."""
+
+    def _init_dma(self):
+        super()._init_dma()
+        self.row_epochs = torch.zeros_like(self.request_state_indices)
+        self.owners = ()
+        for handle in self.cache_handles:
+            handle.runtime.cache_ops.bind(handle, self.row_epochs)
+
+    def start_step(self, metadata, request_state_indices, request_ids=None, num_tokens=0):
+        super().start_step(metadata, request_state_indices, request_ids, num_tokens)
+        ids, old = tuple(request_ids or ()), self.owners
+        if not ids or ids != old:
+            shared = min(len(ids), len(old))
+            changed = [i for i in range(self.row_epochs.numel()) if i >= shared or old[i] != ids[i]]
+            if changed:
+                self.row_epochs[changed] += 1
+            self.owners = ids
+
+    def invalidate_blocks(self, block_ids, request_state_indices):
+        # Match is keyed by logical token. The group checks both page tables before probing.
+        pass
+
+    def reset_hot_state(self):
+        self.row_epochs.add_(1)

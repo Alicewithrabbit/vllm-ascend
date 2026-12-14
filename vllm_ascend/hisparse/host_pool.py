@@ -388,19 +388,22 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
     return tensor
 
 
-def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
+def _hisparse_options(transfer: KVTransferConfig | None) -> Iterator[dict]:
     if transfer is None:
-        return False
+        return
     extra = transfer.kv_connector_extra_config or {}
     if transfer.kv_connector == "MultiConnector":
         connectors = extra.get("connectors", [])
     else:
         connectors = [{"kv_connector": transfer.kv_connector, "kv_connector_extra_config": extra}]
-    return any(
-        connector.get("kv_connector") == "HiSparseConnector"
-        and (connector.get("kv_connector_extra_config") or {}).get("transfer_backend") == "memfabric"
-        for connector in connectors
-    )
+    for connector in connectors:
+        if connector.get("kv_connector") == "HiSparseConnector":
+            yield connector.get("kv_connector_extra_config") or {}
+
+
+def avsg_enabled(vllm_config) -> bool:
+    options = _hisparse_options(getattr(vllm_config, "kv_transfer_config", None))
+    return next(options, {}).get("enable_avsg") is True
 
 
 def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
@@ -426,7 +429,7 @@ def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
 
 
 class AscendHiSparseOffloadManager:
-    def __init__(self, size: int, *, shared: bool) -> None:
+    def __init__(self, size: int, *, shared: bool, prefer_memfd: bool = False) -> None:
         from vllm.distributed import get_tp_group
 
         from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
@@ -435,8 +438,11 @@ class AscendHiSparseOffloadManager:
             raise ValueError("HiSparse Source must be nonempty")
         group = get_tp_group() if shared else None
         device_type = get_ascend_device_type()
+        avsg_memfd = device_type == AscendDeviceType.A3 and prefer_memfd
         if device_type == AscendDeviceType.A2:
             region = A2SharedHostRegion(size, group=group)
+        elif avsg_memfd:
+            region = A2SharedHostRegion(size, group=group, transport_alias=False)
         else:
             try:
                 region = MemFabricSharedHostRegion([size], group=group)
@@ -482,7 +488,8 @@ def install() -> None:
         if isinstance(backend, AscendHiSparseBackend):
             config = get_current_vllm_config_or_none() or ascend_config._INIT_VLLM_CONFIG
             transfer = config.kv_transfer_config if config is not None else None
-            payload = allocate_mapped_host((size,), torch.int8, memfabric=_uses_memfabric(transfer))
+            use_mf = any(opts.get("transfer_backend") == "memfabric" for opts in _hisparse_options(transfer))
+            payload = allocate_mapped_host((size,), torch.int8, memfabric=use_mf)
             registration = payload._hisparse_registration
             registered = registration.tensor.view(torch.int8)
             registered._hisparse_registration = registration
@@ -505,7 +512,7 @@ def install() -> None:
             or not (shared or uses_memfabric_pd(pool.vllm_config.kv_transfer_config))
         ):
             return original(pool, size)
-        manager = AscendHiSparseOffloadManager(size, shared=shared)
+        manager = AscendHiSparseOffloadManager(size, shared=shared, prefer_memfd=avsg_enabled(pool.vllm_config))
         registration = manager.source._hisparse_registration
         registered = registration.tensor.view(torch.int8)
         registered._hisparse_registration = registration

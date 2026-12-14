@@ -53,9 +53,20 @@ def test_offload_manager_selects_a2_region_on_a2_and_memfabric_on_a3():
     assert mgr.shared_region is a3_region
 
 
-def test_offload_manager_supports_a3_memfd_fallback():
+def test_offload_manager_supports_a3_memfd_opt_in_and_fallback():
     tp = NS(rank_in_group=0, world_size=8)
     memfd_region = _make_fake_region(host_pool.A2SharedHostRegion, 64)
+
+    with (
+        patch("vllm.distributed.get_tp_group", return_value=tp),
+        patch("vllm_ascend.device.device_config.get_ascend_device_type", return_value=AscendDeviceType.A3),
+        patch.object(host_pool, "A2SharedHostRegion", return_value=memfd_region) as a2_cls,
+        patch.object(host_pool, "MemFabricSharedHostRegion") as mf_cls,
+    ):
+        mgr = host_pool.AscendHiSparseOffloadManager(64, shared=True, prefer_memfd=True)
+    a2_cls.assert_called_once_with(64, group=tp, transport_alias=False)
+    mf_cls.assert_not_called()
+    assert mgr.shared_region is memfd_region
 
     with (
         patch("vllm.distributed.get_tp_group", return_value=tp),

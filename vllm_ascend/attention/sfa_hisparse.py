@@ -758,6 +758,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
+            ops = cache.runtime.cache_ops
+            avsg = getattr(ops, "uses_avsg", False)
+            if avsg and cache.runtime.is_group_leader:
+                ops.decode_lengths = metadata.seq_lens, metadata.cum_query_lens, metadata.num_decodes
             physical = cache.swap_in(
                 metadata.req_id_per_token[:num_decode],
                 block_table=cache.source_block_table,
@@ -768,7 +772,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
-                lengths = query_lengths[num_decode : num_decode + 1], key_length
+                lengths = (ops.workspace.query_end if avsg else query_lengths[num_decode : num_decode + 1]), key_length
             outputs.append(
                 self._attention_physical(
                     ql_nope[:num_decode],
