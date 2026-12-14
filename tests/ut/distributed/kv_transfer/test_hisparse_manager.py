@@ -20,7 +20,6 @@ def config():
     from vllm.config import KVTransferConfig
 
     return NS(
-        attention_config=NS(hisparse_config=None),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_both",
@@ -95,8 +94,7 @@ def test_manager_shared_source_retains_one_backing(monkeypatch, tp_size, rank):
     tp_group = NS(rank_in_group=rank, world_size=tp_size)
     expected_group = tp_group if tp_size > 1 else None
 
-    def allocate(sizes, *, group, a2_pd, place_pages):
-        assert not a2_pd and not place_pages
+    def allocate(sizes, *, group):
         assert sizes == [64] and group is expected_group
         return region
 
@@ -183,8 +181,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     region = NS(base_tensor=backing)
     tp_group = NS(rank_in_group=0)
 
-    def allocate_shared(sizes, *, group, a2_pd, place_pages):
-        assert not a2_pd and not place_pages
+    def allocate_shared(sizes, *, group):
         assert shared or connector == "pd_memfabric"
         assert sizes == [64]
         assert group is (tp_group if shared else None)
@@ -242,7 +239,7 @@ def test_memfabric_requires_hisparse_connector(monkeypatch, config):
 
 
 @pytest.mark.usefixtures("core_hisparse_backend")
-def test_external_connector_constructs_own_worker(monkeypatch, config):
+def test_external_connector_constructs_own_worker(monkeypatch):
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as core_worker
 
@@ -252,7 +249,7 @@ def test_external_connector_constructs_own_worker(monkeypatch, config):
     monkeypatch.setattr(KVConnectorBase_V1, "__init__", lambda *args: None)
     monkeypatch.setattr(core_worker, "get_hisparse_backend", lambda: object())
     cache_config = NS(hisparse_host_num_blocks=64)
-    connector = HiSparseConnector(config, KVConnectorRole.WORKER, cache_config)
+    connector = HiSparseConnector(NS(), KVConnectorRole.WORKER, cache_config)
     assert type(connector.connector_worker) is AscendHiSparseConnectorWorker
     assert connector.connector_worker.kv_cache_config is cache_config
     assert connector.connector_scheduler is None
