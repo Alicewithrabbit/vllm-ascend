@@ -30,6 +30,10 @@
 #include "ops.h"
 #include "utils.h"
 #include "aclnn_torch_adapter/op_api_common.h"
+#ifndef ASCEND_PLATFORM_310P
+#include "attention/avsg/avsg_match/avsg_match_functional.h"
+#include "attention/avsg/avsg_copy/avsg_copy_functional.h"
+#endif
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
 #include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
@@ -2928,6 +2932,25 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+    ops.def("npu_avsg_match(Tensor(a!) selection_kv_block_table, Tensor(b!) selection_kv_block_status, "
+            "Tensor(c!) selection_topk_indices, Tensor full_kv_block_table, Tensor full_kv_actual_seq, "
+            "Tensor full_q_actual_seq, *, int selection_topk_block_size=64, int kv_block_size=128) "
+            "-> (Tensor, Tensor, Tensor)");
+    ops.impl("npu_avsg_match", torch::kPrivateUse1, &vllm_ascend::avsg::match);
+    ops.def("npu_avsg_match_functional(Tensor selection_kv_block_table, Tensor selection_kv_block_status, "
+            "Tensor selection_topk_indices, Tensor full_kv_block_table, Tensor full_kv_actual_seq, "
+            "Tensor full_q_actual_seq, *, int selection_topk_block_size=64, int kv_block_size=128) "
+            "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)");
+    ops.impl("npu_avsg_match_functional", torch::kPrivateUse1, &vllm_ascend::avsg::match_functional);
+    ops.def("npu_avsg_copy(Tensor(a!) selection_k_rope, Tensor(b!) selection_kv_cache, Tensor full_k_rope, "
+            "Tensor full_kv_cache, Tensor full_q_actual_seq, Tensor stage_two_copy_mapping, "
+            "Tensor stage_two_copy_count) -> ()");
+    ops.impl("npu_avsg_copy", torch::kPrivateUse1, &vllm_ascend::avsg::copy);
+    ops.def("npu_avsg_copy_functional(Tensor selection_k_rope, Tensor selection_kv_cache, Tensor full_k_rope, "
+            "Tensor full_kv_cache, Tensor full_q_actual_seq, Tensor stage_two_copy_mapping, "
+            "Tensor stage_two_copy_count) -> (Tensor, Tensor)");
+    ops.impl("npu_avsg_copy_functional", torch::kPrivateUse1, &vllm_ascend::avsg::copy_functional);
+
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "
@@ -3729,5 +3752,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "int cache_mode=1, int mask_mode=3, int sort_mode=1, *, Tensor(a!) selected_region_ids) -> ()"
     );
     ops.impl("npu_indexer_region_score.ids_out", torch::kPrivateUse1, &vllm_ascend::npu_indexer_region_score_ids_out);
+}
+
+TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Functionalize, ops)
+{
+    ops.impl("npu_avsg_match", TORCH_FN(vllm_ascend::avsg::functionalize_match));
+    ops.impl("npu_avsg_copy", TORCH_FN(vllm_ascend::avsg::functionalize_copy));
 }
 #endif

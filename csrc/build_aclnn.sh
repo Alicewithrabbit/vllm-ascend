@@ -39,6 +39,7 @@ resolve_op_dir() {
         "${ROOT_DIR}/csrc/moe/${op_name}" \
         "${ROOT_DIR}/csrc/gmm/${op_name}" \
         "${ROOT_DIR}/csrc/attention/${op_name}" \
+        "${ROOT_DIR}/csrc/attention/avsg/${op_name}" \
         "${ROOT_DIR}/csrc/mc2/${op_name}" \
         "${ROOT_DIR}/csrc/ffn/${op_name}" \
         "${ROOT_DIR}/csrc/posembedding/${op_name}"; do
@@ -126,6 +127,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
         "attn_res_fwd"
         "chunk_fwd_o_vllm"
         "hisparse_resolve_residency"
+        "avsg_match"
+        "avsg_copy"
         "fused_sparse_attention_overlap"
         "fused_lightning_indexer_manage"
         "fused_quant_lightning_indexer_manage"
@@ -179,6 +182,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
         "hisparse_resolve_residency"
+        "avsg_match"
+        "avsg_copy"
         "fused_sparse_attention_overlap"
         "fused_lightning_indexer_manage"
         "fused_quant_lightning_indexer_manage"
@@ -222,6 +227,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
         "hisparse_resolve_residency"
+        "avsg_match"
+        "avsg_copy"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")

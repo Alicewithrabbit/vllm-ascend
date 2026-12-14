@@ -6,6 +6,10 @@
 #include <torch_npu/csrc/npu/Module.h>
 #include "acl/acl_base_rt.h"
 #include "utils.h"
+#ifndef ASCEND_PLATFORM_310P
+#include "attention/avsg/avsg_match/avsg_match_meta.h"
+#include "attention/avsg/avsg_copy/avsg_copy_meta.h"
+#endif
 #include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
@@ -1683,6 +1687,10 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
 // Pybind on other platform
 namespace {
 TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
+    ops.impl("npu_avsg_match", &vllm_ascend::avsg::match_meta);
+    ops.impl("npu_avsg_match_functional", &vllm_ascend::avsg::match_functional_meta);
+    ops.impl("npu_avsg_copy", &vllm_ascend::avsg::copy_meta);
+    ops.impl("npu_avsg_copy_functional", &vllm_ascend::avsg::copy_functional_meta);
     ops.impl("get_physical_device_id", &vllm_ascend::meta::get_physical_device_id_meta);
     //Gemma rmsnorm meta implementation
     ops.impl("npu_gemma_rms_norm", &vllm_ascend::meta::npu_gemma_rms_norm_meta);
