@@ -41,9 +41,6 @@ TILING_DATA_FIELD_DEF(int64_t, headnum);
 TILING_DATA_FIELD_DEF(int64_t, topk);
 TILING_DATA_FIELD_DEF(int64_t, statesize);
 TILING_DATA_FIELD_DEF(int64_t, ubSize);
-TILING_DATA_FIELD_DEF(int64_t, sourceStride);
-TILING_DATA_FIELD_DEF(int64_t, hotStride);
-TILING_DATA_FIELD_DEF(int64_t, residentStride);
 TILING_DATA_FIELD_DEF(int64_t, residentCols);
 END_TILING_DATA_DEF;
 

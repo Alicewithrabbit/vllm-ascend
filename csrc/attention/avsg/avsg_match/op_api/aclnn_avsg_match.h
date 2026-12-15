@@ -27,6 +27,7 @@ ACLNN_API aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     const aclTensor* fullQActualSeq,
     int64_t selectionTopkBlockSize,
     int64_t kvBlockSize,
+    const aclTensor* residentTable,
     aclTensor* outSelectionKvActualSeq,
     aclTensor* outStageTwoCopyMapping,
     aclTensor* outStageTwoCopyCount,
@@ -34,18 +35,6 @@ ACLNN_API aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     aclOpExecutor** executor);
 
 ACLNN_API aclnnStatus aclnnAvsgMatch(
-    void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream);
-
-// V2 in the standalone CANN extension takes different arguments. Do not reuse its ABI.
-// V3 keeps the original attribute order and appends just the batch-ordered Resident table.
-ACLNN_API aclnnStatus aclnnAvsgMatchV3GetWorkspaceSize(
-    aclTensor* selectionKvBlockTable, aclTensor* selectionKvBlockStatus, aclTensor* selectionTopkIndices,
-    const aclTensor* fullKvBlockTable, const aclTensor* fullKvActualSeq, const aclTensor* fullQActualSeq,
-    int64_t selectionTopkBlockSize, int64_t kvBlockSize, const aclTensor* residentTable,
-    aclTensor* outSelectionKvActualSeq, aclTensor* outStageTwoCopyMapping, aclTensor* outStageTwoCopyCount,
-    uint64_t* workspaceSize, aclOpExecutor** executor);
-
-ACLNN_API aclnnStatus aclnnAvsgMatchV3(
     void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream);
 
 #ifdef __cplusplus

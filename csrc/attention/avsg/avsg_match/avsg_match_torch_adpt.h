@@ -20,14 +20,9 @@ inline MatchOutputs match(const at::Tensor& table, const at::Tensor& status, con
     const std::optional<at::Tensor>& resident_table)
 {
     auto outputs = allocate_match_outputs(indices, kv_seq);
-    if (resident_table) {
-        EXEC_NPU_CMD(aclnnAvsgMatchV3, table, status, indices, full_table, kv_seq, q_seq,
-            selection_topk_block_size, kv_block_size, *resident_table,
-            std::get<0>(outputs), std::get<1>(outputs), std::get<2>(outputs));
-        return outputs;
-    }
     EXEC_NPU_CMD(aclnnAvsgMatch, table, status, indices, full_table, kv_seq, q_seq,
-        selection_topk_block_size, kv_block_size, std::get<0>(outputs), std::get<1>(outputs), std::get<2>(outputs));
+        selection_topk_block_size, kv_block_size, resident_table,
+        std::get<0>(outputs), std::get<1>(outputs), std::get<2>(outputs));
     return outputs;
 }
 

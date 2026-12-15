@@ -55,25 +55,14 @@ aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     const aclTensor* fullQActualSeq,
     int64_t selectionTopkBlockSize,
     int64_t kvBlockSize,
+    const aclTensor* residentTable,
     aclTensor* outSelectionKvActualSeq,
     aclTensor* outStageTwoCopyMapping,
     aclTensor* outStageTwoCopyCount,
     uint64_t* workspaceSize,
     aclOpExecutor** executor)
 {
-    return aclnnAvsgMatchV3GetWorkspaceSize(selectionKvBlockTable, selectionKvBlockStatus, selectionTopkIndices,
-        fullKvBlockTable, fullKvActualSeq, fullQActualSeq, selectionTopkBlockSize, kvBlockSize,
-        nullptr, outSelectionKvActualSeq, outStageTwoCopyMapping,
-        outStageTwoCopyCount, workspaceSize, executor);
-}
 
-aclnnStatus aclnnAvsgMatchV3GetWorkspaceSize(
-    aclTensor* selectionKvBlockTable, aclTensor* selectionKvBlockStatus, aclTensor* selectionTopkIndices,
-    const aclTensor* fullKvBlockTable, const aclTensor* fullKvActualSeq, const aclTensor* fullQActualSeq,
-    int64_t selectionTopkBlockSize, int64_t kvBlockSize, const aclTensor* residentTable,
-    aclTensor* outSelectionKvActualSeq, aclTensor* outStageTwoCopyMapping, aclTensor* outStageTwoCopyCount,
-    uint64_t* workspaceSize, aclOpExecutor** executor)
-{
     OP_CHECK_COMM_INPUT(workspaceSize, executor);
 
     CHECK_RET(
@@ -87,6 +76,9 @@ aclnnStatus aclnnAvsgMatchV3GetWorkspaceSize(
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "block sizes must be positive."), return ACLNN_ERR_PARAM_INVALID);
 
     if (residentTable) {
+        OP_CHECK(IsContiguous(selectionKvBlockTable) && IsContiguous(fullKvBlockTable) && IsContiguous(residentTable),
+            OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Resident Match requires contiguous page tables."),
+            return ACLNN_ERR_PARAM_INVALID);
         OP_CHECK(IsContiguous(selectionKvBlockStatus) && IsContiguous(selectionTopkIndices) &&
             IsContiguous(fullKvActualSeq) && IsContiguous(fullQActualSeq),
             OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Resident Match requires dense indices, state and lengths."),
@@ -123,12 +115,6 @@ aclnnStatus aclnnAvsgMatch(
 {
     L2_DFX_PHASE_2(aclnnAvsgMatch);
     return CommonOpExecutorRun(workspace, workspaceSize, executor, stream); // CommonOpExecutorRun 是框架提供的通用执行函数
-}
-
-aclnnStatus aclnnAvsgMatchV3(
-    void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream)
-{
-    return aclnnAvsgMatch(workspace, workspaceSize, executor, stream);
 }
 
 #ifdef __cplusplus

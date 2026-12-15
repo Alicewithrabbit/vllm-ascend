@@ -156,35 +156,40 @@ def test_avsg_resident_hot_page_zero(mode):
             assert mapping[0, 0, :3].tolist() == [[128, 0], [135, 7], [255, 127]]
 
 
-@pytest.mark.parametrize("short", ["resident", "status"])
-def test_avsg_resident_requires_batch_rows(short):
+@pytest.mark.parametrize("invalid", ["resident", "status", "padded_hot", "padded_source", "padded_resident"])
+def test_avsg_resident_rejects_invalid_tables(invalid):
     table = torch.ones((2, 1), dtype=torch.int32, device="npu")
-    state = table.new_full((1 if short == "status" else 2, 256), -1)
-    resident = table[:1] if short == "resident" else table
-    seq = table.new_tensor([1, 2])
-    with pytest.raises(RuntimeError, match="Resident and status tables"):
+    tables = {"hot": table, "source": table, "resident": table, "status": table.new_full((2, 256), -1)}
+    if invalid.startswith("padded_"):
+        tables[invalid.removeprefix("padded_")] = table.new_ones((2, 2))[:, :1]
+        error = "contiguous page tables"
+    else:
+        tables[invalid] = tables[invalid][:1]
+        error = "resident_table" if invalid == "resident" else "selection_kv_block_status"
+    with pytest.raises(RuntimeError, match=error):
         torch.ops._C_ascend.npu_avsg_match(
-            table,
-            state,
+            tables["hot"],
+            tables["status"],
             table.new_full((2, 1, 64), -1),
-            table,
-            seq,
-            seq,
+            tables["source"],
+            table.new_tensor([128, 128]),
+            table.new_tensor([1, 2]),
             selection_topk_block_size=1,
-            resident_table=resident,
+            resident_table=tables["resident"],
         )
 
 
 @pytest.mark.parametrize("pages", [4, 64])
-def test_avsg_resident_mtp_replay(pages):
+@pytest.mark.parametrize("resident_cols", [3, 5])
+def test_avsg_resident_mtp_replay(pages, resident_cols):
     block, topk = 128, 64
     opts = {"dtype": torch.int32, "device": "npu"}
-    # All resident, partial, all Hot and one empty graph row. Tables are padded views.
-    hot = torch.arange(4 * (pages + 1), **opts).view(4, -1)[:, :pages]
-    source = torch.arange(1, 17, **opts).view(4, 4)[:, :3]
-    resident = torch.zeros((4, 5), **opts)[:, 1:4]
-    start = 4 * (pages + 1)
-    resident[0] = torch.arange(start, start + 3, **opts)
+    # Resident rows may be narrower or wider than the source table.
+    start = 4 * pages
+    hot = torch.arange(start, **opts).view(4, pages)
+    source = torch.arange(1, 17, **opts).view(4, 4)
+    resident = torch.zeros((4, resident_cols), **opts)
+    resident[0, :3] = torch.arange(start, start + 3, **opts)
     resident[1, 0] = start + 3
     status = torch.full((4, 2 * pages * block), -1, **opts)
     ends = torch.tensor([4, 8, 12, 12], **opts)
@@ -395,7 +400,7 @@ def test_avsg_full_hot_reuse(resident, tokens, expected_counts):
     ).npu()
     cache = torch.zeros_like(full[:2])
     cache[1].copy_(full[2])
-    kwargs = {"resident_table": hot.new_tensor([[0, 0, 1]])} if resident else {}
+    resident_table = hot.new_tensor([[0, 0, 1]]) if resident else None
 
     def step(indices, length):
         ends = hot.new_tensor([indices.size(0)])
@@ -407,7 +412,7 @@ def test_avsg_full_hot_reuse(resident, tokens, expected_counts):
             hot.new_tensor([length]),
             ends,
             selection_topk_block_size=1,
-            **kwargs,
+            resident_table=resident_table,
         )
         torch.ops._C_ascend.npu_avsg_copy(cache[:, :, :0], cache, full[:, :, :0], full, ends, mapping, counts)
         return reuse, counts
