@@ -25,6 +25,7 @@ def test_capture_reset_survives_small_then_large_batch(replay):
     states = torch.arange(size, dtype=torch.int32, device="npu")
     source = torch.arange(size * pages, dtype=torch.int32, device="npu").view(size, pages) + 1
     hot = source + size * pages
+    hot[7, 0] = 0  # Page 0 remains valid when this request moves to the first batch row.
     worker = object.__new__(AVSGConnectorWorker)
     worker.request_state_indices = states
     worker.status = states.new_full((2, size, 2 * page * pages), -1)
