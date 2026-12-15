@@ -2,5 +2,5 @@ pr: 5
 entries:
   - category: feature
     text: >-
-      AVSG Copy now writes KV and RoPE directly to interleaved destination
-      pages. Each view can use its own page stride without repacking the cache.
+      In-place AVSG Copy supports interleaved destination pages with
+      independent KV and RoPE page strides and packed rows.

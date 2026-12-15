@@ -85,10 +85,19 @@ Caches use `[blocks, kv_block_size, channels]` and a common FP16, BF16 or INT8 d
 Full and selection caches must agree on block size and on each corresponding channel
 width. RoPE supports up to 64 channels and KV up to 1024.
 
-Copy accepts interleaved destination pages. Rows within a page must be packed and
-pages must not overlap. KV and RoPE can have different page strides. A destination
-in the mapping is always a logical row. For example, with 128 rows per page,
-destination 391 writes page 3, row 7 in each view, preserving any gaps between pages.
+Each valid mapping pair is `(src, dst)`. Both values already include the page IDs
+selected by the block tables. Pass the mapping from Match to Copy unchanged.
+For page size `P`, Copy writes `cache[dst // P, dst % P, :]` in each destination
+view. With `P = 128`, `dst = 391` selects page 3 and row 7. Page pitches of
+256 KV rows and 536 RoPE rows put that entry at rows 775 and 1615 relative
+to the respective view starts.
+
+For a nonempty destination shaped `[N, P, C]`, PyTorch strides are in elements.
+Use `stride(2) == 1`, `stride(1) == C` and `stride(0) >= P * C`. KV and RoPE
+can have independent page strides. Full-cache views can also have independent
+row strides with contiguous channels. For packed INT8 KV with no separate RoPE,
+use `selection_kv_cache[:, :, :0]` and `full_kv_cache[:, :, :0]` as the two RoPE
+arguments.
 
 - `npu_avsg_match_functional` returns the three Match results followed by updated
   copies of the table, status and indices in that order.
