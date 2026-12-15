@@ -195,25 +195,67 @@ def test_avsg_multistep(dtype, block_size, max_seq_len, mode, offload):
             np.testing.assert_array_equal(actual, expected, err_msg=f"{name} mismatch at step {step}")
 
 
-def test_avsg_copy_strided_destinations():
-    # Each view starts inside its storage. Verify the gaps, prefix and suffix too.
+@pytest.mark.parametrize(
+    "dtype,kv_width,rope_width,src_kv,src_rope,dst_kv,dst_rope",
+    [
+        (torch.bfloat16, KV_DIM, ROPE_DIM, 128, 128, 256, 536),
+        (torch.bfloat16, KV_DIM, ROPE_DIM, 384, 512, 256, 536),
+        (torch.int8, 656, 0, 128, 128, 256, 256),
+    ],
+)
+def test_avsg_copy_strided_destinations(dtype, kv_width, rope_width, src_kv, src_rope, dst_kv, dst_rope):
     src = torch.tensor([0, 128, 511, 258, 129])
     dst = torch.tensor([511, 127, 128, 384, 256])
     generator = torch.Generator().manual_seed(SEED)
 
-    def make_cache(width, pitch):
-        full = torch.randint(-2000, 2000, (4, BLOCK_SIZE, width), generator=generator).bfloat16()
-        expected = torch.full((5 + 3 * pitch + BLOCK_SIZE + 7, width), -1, dtype=full.dtype)
+    def make_cache(width, src_pitch, dst_pitch):
+        # Use distinct offsets and retain the neighboring layer's data in the gaps.
+        full = torch.randint(-100, 100, (3 + 4 * src_pitch, width), dtype=dtype, generator=generator)
+        expected = torch.randint(-100, 100, (5 + 4 * dst_pitch + 7, width), dtype=dtype, generator=generator)
+        shape = (4, BLOCK_SIZE, width)
+        source = full.npu().as_strided(shape, (src_pitch * width, width, 1), 3 * width)
         slab = expected.npu()
-        view = slab.as_strided(full.shape, (pitch * width, width, 1), 5 * width)
-        expected[5 + (dst // BLOCK_SIZE) * pitch + dst % BLOCK_SIZE] = full.flatten(0, 1)[src]
-        return view, full.npu(), slab, expected
+        view = slab.as_strided(shape, (dst_pitch * width, width, 1), 5 * width)
+        expected[5 + (dst // BLOCK_SIZE) * dst_pitch + dst % BLOCK_SIZE] = full[
+            3 + (src // BLOCK_SIZE) * src_pitch + src % BLOCK_SIZE
+        ]
+        return view, source, slab, expected
 
-    rope, full_rope, rope_slab, expected_rope = make_cache(ROPE_DIM, 536)
-    cache, full_cache, kv_slab, expected_kv = make_cache(KV_DIM, 256)
+    cache, full_cache, kv_slab, expected_kv = make_cache(kv_width, src_kv, dst_kv)
+    if rope_width:
+        rope, full_rope, rope_slab, expected_rope = make_cache(rope_width, src_rope, dst_rope)
+    else:
+        rope, full_rope = cache[:, :, :0], full_cache[:, :, :0]
     pairs = torch.stack((src, dst), dim=1).int().view(1, 1, -1, 2).npu()
     ends = torch.ones(1, device="npu", dtype=torch.int32)
     counts = torch.full((1, 1), src.numel(), device="npu", dtype=torch.int32)
     torch.ops._C_ascend.npu_avsg_copy(rope, cache, full_rope, full_cache, ends, pairs, counts)
-    assert torch.equal(rope_slab.cpu(), expected_rope)
+    if rope_width:
+        assert torch.equal(rope_slab.cpu(), expected_rope)
     assert torch.equal(kv_slab.cpu(), expected_kv)
+
+
+@pytest.mark.parametrize("component", ["kv", "rope"])
+@pytest.mark.parametrize("layout", ["broadcast", "overlapping_pages", "unpacked_rows", "unpacked_channels"])
+def test_avsg_copy_rejects_invalid_destination(component, layout):
+    def destination(name, width):
+        shape = (2, BLOCK_SIZE, width)
+        if name != component:
+            return torch.empty(shape, dtype=torch.bfloat16, device="npu")
+        buf = torch.empty((2, BLOCK_SIZE, width * 2), dtype=torch.bfloat16, device="npu")
+        if layout == "broadcast":
+            return buf.flatten()[:1].expand(shape)
+        if layout == "overlapping_pages":
+            return buf.as_strided(shape, ((BLOCK_SIZE - 1) * width, width, 1))
+        if layout == "unpacked_channels":
+            return buf[:, :, ::2]
+        return buf[:, :, :width]
+
+    rope = destination("rope", ROPE_DIM)
+    cache = destination("kv", KV_DIM)
+    ends = torch.ones(1, device="npu", dtype=torch.int32)
+    mapping = ends.new_zeros((1, 1, 1, 2))
+    counts = ends.new_zeros((1, 1))
+    full_rope, full_cache = rope.new_empty(rope.shape), cache.new_empty(cache.shape)
+    with pytest.raises(RuntimeError, match="Hot pages require packed rows and non-overlapping page strides"):
+        torch.ops._C_ascend.npu_avsg_copy(rope, cache, full_rope, full_cache, ends, mapping, counts)

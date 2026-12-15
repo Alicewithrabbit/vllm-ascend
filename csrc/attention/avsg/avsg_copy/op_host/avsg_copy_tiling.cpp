@@ -23,6 +23,29 @@ constexpr int64_t MAX_K_ROPE_DIM = 64;
 constexpr int64_t MAX_KV_CACHE_DIM = 1024;
 constexpr int64_t DOUBLE_BUFFER_COUNT = 2;
 
+struct CacheStrides {
+    int64_t page;
+    int64_t row;
+};
+
+CacheStrides GetCacheStrides(const gert::Stride* stride, int64_t blockSize, int64_t width, bool destination)
+{
+    const CacheStrides dense{blockSize * width, width};
+    if (width == 0 || stride == nullptr || stride->GetDimNum() == 0) {
+        return dense;
+    }
+    const auto dims = stride->GetDimNum();
+    const CacheStrides actual{stride->GetStride(0), dims > 1 ? stride->GetStride(1) : 0};
+    if (!destination) {
+        return actual.page > 0 && actual.row > 0 ? actual : dense;
+    }
+    // A writable view needs packed rows. Explicit zero strides can describe a broadcast.
+    if (dims != 3 || stride->GetStride(2) != 1 || actual.row != width || actual.page < dense.page) {
+        return {-1, -1};
+    }
+    return actual;
+}
+
 template <typename T>
 T CeilDiv(T value, T divisor)
 {
@@ -136,53 +159,14 @@ ge::graphStatus AvsgCopyTiling::GetShapeAndDtypeInfo()
             OPS_LOG_E(context_->GetNodeName(), "full K-Rope dtype is incompatible."), return ge::GRAPH_FAILED);
     }
 
-    const gert::Stride* kvStride = context_->GetRequiredInputStride(FULL_KV_CACHE_IDX);
-    int64_t kvStride0 = 0;
-    int64_t kvStride1 = 0;
-    if (kvStride != nullptr && kvStride->GetDimNum() >= 2) {
-        kvStride0 = kvStride->GetStride(0);
-        kvStride1 = kvStride->GetStride(1);
-    }
-    if (kvStride0 <= 0 || kvStride1 <= 0) {
-        kvStride1 = fullKvCacheShape.GetDim(2);
-        kvStride0 = blockSize * kvStride1;
-    }
-    int64_t ropeStride0 = 0;
-    int64_t ropeStride1 = 0;
-    if (hasKRope) {
-        const gert::Stride* ropeStride = context_->GetOptionalInputStride(FULL_K_ROPE_IDX);
-        if (ropeStride != nullptr && ropeStride->GetDimNum() >= 2) {
-            ropeStride0 = ropeStride->GetStride(0);
-            ropeStride1 = ropeStride->GetStride(1);
-        }
-        if (ropeStride0 <= 0 || ropeStride1 <= 0) {
-            ropeStride1 = ropeDim;
-            ropeStride0 = blockSize * ropeStride1;
-        }
-    }
-
-    // A Hot page is packed internally, but adjacent pages may contain other layers.
-    auto pageStride = [blockSize](const gert::Stride* stride, int64_t width) -> int64_t {
-        if (width == 0 || stride == nullptr || stride->GetDimNum() == 0) {
-            return blockSize * width;
-        }
-        if (stride->GetDimNum() != 3) {
-            return -1;
-        }
-        const int64_t s0 = stride->GetStride(0);
-        const int64_t s1 = stride->GetStride(1);
-        const int64_t s2 = stride->GetStride(2);
-        if (s0 == 0 && s1 == 0 && s2 == 0) {
-            return blockSize * width;
-        }
-        if (s2 != 1 || s1 != width || s0 < blockSize * width) {
-            return -1;
-        }
-        return s0;
-    };
-    const auto dstKv = pageStride(context_->GetRequiredInputStride(SEL_KV_CACHE_IDX), selKvCacheShape.GetDim(2));
-    const auto dstRope = pageStride(context_->GetRequiredInputStride(SEL_K_ROPE_IDX), hasKRope ? ropeDim : 0);
-    OPS_ERR_IF(dstKv < 0 || dstRope < 0,
+    const auto kvDim = fullKvCacheShape.GetDim(2);
+    const auto ropeWidth = hasKRope ? ropeDim : 0;
+    const auto srcKv = GetCacheStrides(context_->GetRequiredInputStride(FULL_KV_CACHE_IDX), blockSize, kvDim, false);
+    const auto srcRope =
+        GetCacheStrides(context_->GetOptionalInputStride(FULL_K_ROPE_IDX), blockSize, ropeWidth, false);
+    const auto dstKv = GetCacheStrides(context_->GetRequiredInputStride(SEL_KV_CACHE_IDX), blockSize, kvDim, true);
+    const auto dstRope = GetCacheStrides(context_->GetRequiredInputStride(SEL_K_ROPE_IDX), blockSize, ropeWidth, true);
+    OPS_ERR_IF(dstKv.page < 0 || dstRope.page < 0,
         OPS_LOG_E(context_->GetNodeName(), "Hot pages require packed rows and non-overlapping page strides."),
         return ge::GRAPH_FAILED);
     tilingData_.set_bshCapacity(bshCapacity);
@@ -192,14 +176,14 @@ ge::graphStatus AvsgCopyTiling::GetShapeAndDtypeInfo()
     tilingData_.set_fullKvBlockSize(blockSize);
     tilingData_.set_fullKvBlockSizeLog2(static_cast<int32_t>(__builtin_ctzll(static_cast<uint64_t>(blockSize))));
     tilingData_.set_kRopeDim(ropeDim);
-    tilingData_.set_kvCacheDim(fullKvCacheShape.GetDim(2));
-    tilingData_.set_fullKvCacheStride0(kvStride0);
-    tilingData_.set_fullKvCacheStride1(kvStride1);
-    tilingData_.set_fullKRopeStride0(ropeStride0);
-    tilingData_.set_fullKRopeStride1(ropeStride1);
+    tilingData_.set_kvCacheDim(kvDim);
+    tilingData_.set_fullKvCacheStride0(srcKv.page);
+    tilingData_.set_fullKvCacheStride1(srcKv.row);
+    tilingData_.set_fullKRopeStride0(srcRope.page);
+    tilingData_.set_fullKRopeStride1(srcRope.row);
     tilingData_.set_hasKRope(hasKRope ? 1 : 0);
-    tilingData_.set_selKvPageStride(dstKv);
-    tilingData_.set_selRopePageStride(dstRope);
+    tilingData_.set_selKvPageStride(dstKv.page);
+    tilingData_.set_selRopePageStride(dstRope.page);
     return ge::GRAPH_SUCCESS;
 }
 
