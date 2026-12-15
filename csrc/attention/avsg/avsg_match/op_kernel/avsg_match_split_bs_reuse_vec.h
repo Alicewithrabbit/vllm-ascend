@@ -371,14 +371,14 @@ private:
             static_cast<uint32_t>(tiling_->fullMaxBlockNum * sizeof(int32_t)),
             0, 0, 0};
         DataCopyPad(localFullBlkTable,
-                    fullKvBlockTableGm_[globalBatchId * tiling_->sourceStride],
+                    fullKvBlockTableGm_[globalBatchId * tiling_->fullMaxBlockNum],
                     fullCopyParams, padParams);
         DataCopyExtParams selCopyParams{
             static_cast<uint16_t>(1),
             static_cast<uint32_t>(tiling_->selMaxBlockNum * sizeof(int32_t)),
             0, 0, 0};
         DataCopyPad(localSelBlkTable,
-                    selKvBlockTableGm_[globalBatchId * tiling_->hotStride],
+                    selKvBlockTableGm_[globalBatchId * tiling_->selMaxBlockNum],
                     selCopyParams, padParams);
         SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
     }
@@ -1233,7 +1233,7 @@ private:
         auto pages = cursor.Alloc<int32_t>(cols + 1);
         DataCopyExtParams copy{1, static_cast<uint32_t>(cols * sizeof(int32_t)), 0, 0, 0};
         SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
-        DataCopyPad(pages, residentGm_[batch * tiling_->residentStride], copy, DataCopyPadExtParams<int32_t>{});
+        DataCopyPad(pages, residentGm_[batch * tiling_->residentCols], copy, DataCopyPadExtParams<int32_t>{});
         SetWaitFlag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
         pages.SetValue(cols, 0);
         SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);

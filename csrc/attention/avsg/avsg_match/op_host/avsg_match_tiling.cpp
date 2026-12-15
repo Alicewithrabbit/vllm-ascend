@@ -24,6 +24,7 @@ constexpr int32_t FULL_KV_ACTSEQ_IDX = 4;
 constexpr int32_t FULL_Q_ACTSEQ_IDX = 5;
 constexpr int32_t RESIDENT_TABLE_IDX = 6;
 constexpr int64_t RESIDENT_VECTOR_WIDTH = 64;
+constexpr int64_t MAX_RESIDENT_HOT_SLOTS = 8192;
 constexpr int64_t DEFAULT_TOPK_BLOCK_SIZE = 64;
 constexpr size_t CONST1 = 1;
 constexpr size_t CONST2 = 2;
@@ -117,7 +118,10 @@ ge::graphStatus AvsgMatchTiling::GetSelBlockTable()
     OPS_ERR_IF((dimsN != CONST2),
         OPS_LOG_E(context_->GetNodeName(), "selection_kv_block_status dim:%lu should be 2.", dimsN),
         return ge::GRAPH_FAILED);
-    tilingData_.set_hotStride(tilingData_.get_selMaxBlockNum());
+    OPS_ERR_IF(tilingData_.get_residentCols() &&
+        (selKvBlkStShape.GetDim(0) < batchSize_ || selKvBlkStShape.GetDim(1) % CONST2 != 0),
+        OPS_LOG_E(context_->GetNodeName(), "selection_kv_block_status needs a row per request and two words per slot."),
+        return ge::GRAPH_FAILED);
     stateSize_ = selKvBlkStShape.GetDim(CONST1) / CONST2;
     // Hash slot extraction and probing use statesize - 1 as a bit mask.
     OPS_ERR_IF(stateSize_ <= 0 || (stateSize_ & (stateSize_ - 1)) != 0,
@@ -164,20 +168,9 @@ ge::graphStatus AvsgMatchTiling::CheckSelInfo()
     OPS_ERR_IF((headnum_ != 1),
         OPS_LOG_E(context_->GetNodeName(), "selection_topk_indices headnum_:%ld only supports 1.", headnum_),
         return ge::GRAPH_FAILED);
-    // Get batchSize_ from full_q_actual_seq dim0
-    auto fulQSeqIn = context_->GetRequiredInputShape(FULL_Q_ACTSEQ_IDX);
-    OPS_ERR_IF(fulQSeqIn == nullptr, OPS_LOG_E(context_->GetNodeName(), "get fulQSeqIn nullptr."),
-        return ge::GRAPH_FAILED);
-    gert::Shape fulQSeqInShape = fulQSeqIn->GetOriginShape();
-    batchSize_ = fulQSeqInShape.GetDim(0);
-    // full_kv_actual_seq dim0 must match full_q_actual_seq dim0
-    auto fulKvSeqIn = context_->GetRequiredInputShape(FULL_KV_ACTSEQ_IDX);
-    OPS_ERR_IF(fulKvSeqIn == nullptr, OPS_LOG_E(context_->GetNodeName(), "get fulKvSeqIn nullptr."),
-        return ge::GRAPH_FAILED);
-    gert::Shape fulKvSeqInShape = fulKvSeqIn->GetOriginShape();
-    OPS_ERR_IF((fulKvSeqInShape.GetDim(0) != batchSize_),
-        OPS_LOG_E(context_->GetNodeName(), "full_kv_actual_seq dim0:%ld should == full_q_actual_seq dim0:%ld.",
-            fulKvSeqInShape.GetDim(0), batchSize_), return ge::GRAPH_FAILED);
+    OPS_ERR_IF(tilingData_.get_residentCols() && (batchSize_ < 1 || t_ > INT32_MAX ||
+        stateSize_ > MAX_RESIDENT_HOT_SLOTS || topk_ <= 0 || topk_ % RESIDENT_VECTOR_WIDTH || stateSize_ % topk_),
+        OPS_LOG_E(context_->GetNodeName(), "Invalid Resident Match geometry."), return ge::GRAPH_FAILED);
     OPS_ERR_IF((t_ < batchSize_),
         OPS_LOG_E(context_->GetNodeName(), "t_:%ld should >= batchSize_:%ld.", t_, batchSize_),
         return ge::GRAPH_FAILED);
@@ -216,8 +209,9 @@ ge::graphStatus AvsgMatchTiling::GetFullKvBlkTable()
     OPS_ERR_IF(fulKvBlkTInShape.GetDim(1) > MAX_TOKEN_COUNT / kvBlockSize_,
         OPS_LOG_E(context_->GetNodeName(), "full KV capacity exceeds the packed 24-bit token range."),
         return ge::GRAPH_FAILED);
+    OPS_ERR_IF(tilingData_.get_residentCols() && fulKvBlkTInShape.GetDim(1) < 1,
+        OPS_LOG_E(context_->GetNodeName(), "Resident Match requires a nonempty source table."), return ge::GRAPH_FAILED);
     tilingData_.set_fullMaxBlockNum(fulKvBlkTInShape.GetDim(1));
-    tilingData_.set_sourceStride(fulKvBlkTInShape.GetDim(1));
     tilingData_.set_batchsize(batchSize_);
     tilingData_.set_t(t_);
     tilingData_.set_headnum(headnum_);
@@ -236,13 +230,18 @@ ge::graphStatus AvsgMatchTiling::GetSeqLenIn()
     auto fulQSeqIn = context_->GetRequiredInputShape(FULL_Q_ACTSEQ_IDX);
     OPS_ERR_IF(fulQSeqIn == nullptr || fulQSeqIn->GetOriginShape().GetDimNum() != 1,
         OPS_LOG_E(context_->GetNodeName(), "full_q_actual_seq dim should be 1."), return ge::GRAPH_FAILED);
+    batchSize_ = fulQSeqIn->GetOriginShape().GetDim(0);
+    OPS_ERR_IF(fulKvSeqIn->GetOriginShape().GetDim(0) != batchSize_,
+        OPS_LOG_E(context_->GetNodeName(), "full_kv_actual_seq and full_q_actual_seq must have the same batch size."),
+        return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
 
 ge::graphStatus AvsgMatchTiling::GetInputDtypeInfo()
 {
-    for (int32_t inputIdx = 0; inputIdx <= FULL_Q_ACTSEQ_IDX; ++inputIdx) {
-        auto inputDesc = context_->GetRequiredInputDesc(inputIdx);
+    const int32_t lastInput = tilingData_.get_residentCols() ? RESIDENT_TABLE_IDX : FULL_Q_ACTSEQ_IDX;
+    for (int32_t inputIdx = 0; inputIdx <= lastInput; ++inputIdx) {
+        const auto* inputDesc = context_->GetInputDesc(inputIdx);
         OPS_ERR_IF(inputDesc == nullptr || inputDesc->GetDataType() != ge::DT_INT32,
             OPS_LOG_E(context_->GetNodeName(), "kv cache idx dtype should be int32."), return ge::GRAPH_FAILED);
     }
@@ -252,38 +251,16 @@ ge::graphStatus AvsgMatchTiling::GetInputDtypeInfo()
 ge::graphStatus AvsgMatchTiling::GetResidentInfo()
 {
     const auto* table = context_->GetOptionalInputShape(RESIDENT_TABLE_IDX);
+    tilingData_.set_residentCols(0);
     if (table == nullptr) {
-        tilingData_.set_residentCols(0);
         return ge::GRAPH_SUCCESS;
     }
     const auto& resident = table->GetOriginShape();
-    const auto& status = context_->GetRequiredInputShape(SEL_KV_BLOCK_STAT_IDX)->GetOriginShape();
-    const auto* desc = context_->GetOptionalInputDesc(RESIDENT_TABLE_IDX);
-    OPS_ERR_IF(!desc || desc->GetDataType() != ge::DT_INT32 || resident.GetDimNum() != CONST2 ||
-        resident.GetDim(0) < batchSize_ || resident.GetDim(1) <= 0 ||
-        status.GetDim(0) < batchSize_ || status.GetDim(1) != 2 * stateSize_,
-        OPS_LOG_E(context_->GetNodeName(), "Expected int32 Resident and status tables covering the batch and all Hot slots."),
+    OPS_ERR_IF(resident.GetDimNum() != CONST2 || resident.GetDim(0) < batchSize_ || resident.GetDim(1) <= 0,
+        OPS_LOG_E(context_->GetNodeName(), "resident_table must be a nonempty 2D table covering the batch."),
         return ge::GRAPH_FAILED);
-    const int64_t cols = tilingData_.get_fullMaxBlockNum();
-    OPS_ERR_IF(batchSize_ < 1 || cols < 1 || t_ > INT32_MAX || selTopKBlockSize_ != 1 || stateSize_ > 8192 ||
-        topk_ <= 0 || topk_ % RESIDENT_VECTOR_WIDTH || stateSize_ % topk_,
-        OPS_LOG_E(context_->GetNodeName(), "Invalid Resident Match geometry."), return ge::GRAPH_FAILED);
-    auto rowStride = [this](int32_t input, int64_t width) -> int64_t {
-        const auto* stride = context_->GetInputStride(input);
-        if (!stride) {
-            return width;
-        }
-        return stride->GetDimNum() == CONST2 && stride->GetStride(1) == 1 && stride->GetStride(0) >= width ?
-            stride->GetStride(0) : -1;
-    };
-    tilingData_.set_sourceStride(rowStride(FULL_KV_BLOCK_TABLE_IDX, cols));
-    tilingData_.set_hotStride(rowStride(SEL_KV_BLOCK_TABLE_IDX, tilingData_.get_selMaxBlockNum()));
-    tilingData_.set_residentStride(rowStride(RESIDENT_TABLE_IDX, resident.GetDim(1)));
-    OPS_ERR_IF(tilingData_.get_sourceStride() < 0 || tilingData_.get_hotStride() < 0 ||
-        tilingData_.get_residentStride() < 0,
-        OPS_LOG_E(context_->GetNodeName(), "Match requires contiguous page IDs within each row."),
-        return ge::GRAPH_FAILED);
-    tilingData_.set_residentCols(std::min(cols, resident.GetDim(1)));
+    // Keep the physical row width even when fewer columns are needed for lookup.
+    tilingData_.set_residentCols(resident.GetDim(1));
     return ge::GRAPH_SUCCESS;
 }
 
@@ -294,7 +271,8 @@ int64_t AvsgMatchTiling::ResidentScratchBytes()
     const int64_t hot = align(tilingData_.get_selMaxBlockNum());
     const int64_t vec = topk_ * sizeof(int32_t), records = stateSize_ * sizeof(int32_t);
     // Resident lookup uses one guard column and five TopK vectors including the modulo mask.
-    const int64_t lookup = align((tilingData_.get_residentCols() + 1) * sizeof(int32_t)) + 5 * vec + align(topk_ / 8);
+    const int64_t cols = std::min(tilingData_.get_residentCols(), tilingData_.get_fullMaxBlockNum());
+    const int64_t lookup = align((cols + 1) * sizeof(int32_t)) + 5 * vec + align(topk_ / 8);
     const int64_t evict = topk_ + align(stateSize_ / 8) + records + std::max(records, 6 * vec);
     const int64_t insert = 9 * vec + 3 * topk_;
     // Page-table allocations align entries, while the count buffer aligns bytes.
@@ -306,23 +284,18 @@ ge::graphStatus AvsgMatchTiling::GetShapeAttrsInfo()
 {
     OPS_ERR_IF(context_ == nullptr, OPS_LOG_E("AvsgMatch", "context can not be nullptr."),
         return ge::GRAPH_FAILED);
-    if (GetInputAttrs() != ge::GRAPH_SUCCESS) {
+    if (GetInputAttrs() != ge::GRAPH_SUCCESS || GetSeqLenIn() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
-    if (GetSelBlockTable() != ge::GRAPH_SUCCESS || GetTopkIndices() != ge::GRAPH_SUCCESS) {
-        return ge::GRAPH_FAILED;
-    }
-    if (GetSeqLenIn() != ge::GRAPH_SUCCESS || CheckSelInfo() != ge::GRAPH_SUCCESS) {
+    if (GetResidentInfo() != ge::GRAPH_SUCCESS || GetSelBlockTable() != ge::GRAPH_SUCCESS ||
+        GetTopkIndices() != ge::GRAPH_SUCCESS || CheckSelInfo() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     if (GetFullKvBlkTable() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     // dtype校验
-    if (GetInputDtypeInfo() != ge::GRAPH_SUCCESS) {
-        return ge::GRAPH_FAILED;
-    }
-    return GetResidentInfo();
+    return GetInputDtypeInfo();
 }
 
 ge::graphStatus AvsgMatchTiling::DoOpTiling()
