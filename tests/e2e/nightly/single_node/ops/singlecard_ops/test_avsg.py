@@ -318,11 +318,31 @@ def test_avsg_multistep(dtype, block_size, max_seq_len, mode, offload):
             np.testing.assert_array_equal(actual, expected, err_msg=f"{name} mismatch at step {step}")
 
 
+@pytest.mark.parametrize("k", [1, 4, 16, 32])
+def test_avsg_default_short_topk(k):
+    # The default grouped path can have fewer than one int32 compare repeat.
+    table = torch.arange(32, dtype=torch.int32, device="npu").view(1, -1)
+    status = table.new_full((1, 8192), -1)
+    ids = torch.arange(k, dtype=torch.int32, device="npu").expand(2, 1, k).clone()
+    ids[1, 0, -1] = -1
+    for copied in (k, 0):
+        selected = ids.clone()
+        reuse, _, counts = torch.ops._C_ascend.npu_avsg_match(
+            table, status, selected, table.clone(), table.new_tensor([4096]), table.new_tensor([2])
+        )
+        assert counts.flatten().tolist() == [copied, 0]
+        assert reuse.item() == 2 * k - 1 - copied
+        assert torch.equal(selected, ids)
+
+
 @pytest.mark.parametrize("resident", [False, True])
-@pytest.mark.parametrize("reverse", [False, True])
-def test_avsg_full_hot_reuse(resident, reverse):
-    # After filling the pool, leave two slots eligible for eviction. The query
-    # that hits the first one must keep it until Copy has served both queries.
+@pytest.mark.parametrize(
+    "tokens,expected_counts",
+    [([0, 128], [0, 1]), ([128, 0], [1, 0]), ([0, 129, 129, 0], [0, 1, 0, 0]), ([129, 0, 129, 0], [1, 0, 0, 0])],
+)
+def test_avsg_full_hot_reuse(resident, tokens, expected_counts):
+    # Only slots 0 and 1 are cold. Token 0 must survive the step, even when
+    # the miss comes first. Token 129 aliases 1 and must be copied only once.
     hot = torch.zeros((1, 1), dtype=torch.int32, device="npu")
     table = torch.arange(3, dtype=torch.int32, device="npu").view(1, 3)
     status = hot.new_full((1, 256), -1)
@@ -354,19 +374,21 @@ def test_avsg_full_hot_reuse(resident, reverse):
     for length in range(129, 137):
         step(warm.clone(), length)
 
-    tokens = [128, 0] if reverse else [0, 128]
-    indices = hot.new_full((2, 1, 64), -1)
+    indices = hot.new_full((len(tokens), 1, 64), -1)
     indices[:, 0, 0] = hot.new_tensor(tokens)
     if resident:
         # Token 257 aliases the eviction candidate modulo 128 but lives on a Resident page.
         indices[:, 0, 1] = 257
-    reuse, counts = step(indices, 259)
-    assert reuse.item() == 1 and counts.sum().item() == 1
+    reuse, counts = step(indices, 257 + len(tokens))
+    assert reuse.item() == len(tokens) - 1
+    assert counts.flatten().tolist() == expected_counts
     rows = indices[:, 0, 0].cpu().long()
-    assert rows.tolist() == ([1, 0] if reverse else [0, 1])
+    assert rows.tolist() == [int(token != 0) for token in tokens]
     assert torch.equal(cache.cpu().flatten(0, 1)[rows], full.cpu().flatten(0, 1)[tokens])
     if resident:
-        assert indices[:, 0, 1].tolist() == [129, 129]
+        assert indices[:, 0, 1].tolist() == [129] * len(tokens)
+    width = 2 if resident else 1
+    assert indices[:, 0, width:].eq(-1).all().item()
 
 
 @pytest.mark.parametrize(
