@@ -36,17 +36,16 @@ ACLNN_API aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
 ACLNN_API aclnnStatus aclnnAvsgMatch(
     void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream);
 
-// Pass all four Resident inputs and the physical row stride together.
-// With no extra inputs and zero stride V2 has the original Match semantics.
-ACLNN_API aclnnStatus aclnnAvsgMatchV2GetWorkspaceSize(
+// V2 in the standalone CANN extension takes different arguments. Do not reuse its ABI.
+// V3 keeps the original attribute order and appends just the batch-ordered Resident table.
+ACLNN_API aclnnStatus aclnnAvsgMatchV3GetWorkspaceSize(
     aclTensor* selectionKvBlockTable, aclTensor* selectionKvBlockStatus, aclTensor* selectionTopkIndices,
     const aclTensor* fullKvBlockTable, const aclTensor* fullKvActualSeq, const aclTensor* fullQActualSeq,
-    const aclTensor* logicalIndices, const aclTensor* residentTable, const aclTensor* requestState,
-    const aclTensor* validRows, int64_t selectionTopkBlockSize, int64_t kvBlockSize, int64_t attentionBlockStride,
+    int64_t selectionTopkBlockSize, int64_t kvBlockSize, const aclTensor* residentTable,
     aclTensor* outSelectionKvActualSeq, aclTensor* outStageTwoCopyMapping, aclTensor* outStageTwoCopyCount,
     uint64_t* workspaceSize, aclOpExecutor** executor);
 
-ACLNN_API aclnnStatus aclnnAvsgMatchV2(
+ACLNN_API aclnnStatus aclnnAvsgMatchV3(
     void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream);
 
 #ifdef __cplusplus

@@ -111,155 +111,125 @@ def test_avsg_meta(shape):
 
 def test_avsg_resident_meta():
     with torch.device("meta"):
-        rows, topk = 16, 128
-        hot = torch.empty((4, 4), dtype=torch.int32)
-        status = torch.empty((4, 2 * 512), dtype=torch.int32)
-        selected = torch.empty((rows, 1, topk), dtype=torch.int32)
-        table = torch.empty((4, 65), dtype=torch.int32)
-        seq = torch.empty(4, dtype=torch.int32)
-        logical = torch.empty((rows, topk), dtype=torch.int32)
-        outputs = torch.ops._C_ascend.npu_avsg_match(
-            hot, status, selected, table, seq, seq, logical, table, seq, seq[:1], 536, BLOCK_SIZE
+        table = torch.empty((2, 4), dtype=torch.int32)
+        status = torch.empty((2, 1024), dtype=torch.int32)
+        indices = torch.empty((8, 1, 128), dtype=torch.int32)
+        seq = torch.empty(2, dtype=torch.int32)
+        args = (table, status, indices, table, seq, seq)
+        kwargs = dict(selection_topk_block_size=1, kv_block_size=128, resident_table=table)
+        outputs = torch.ops._C_ascend.npu_avsg_match(*args, **kwargs)
+        assert [t.shape for t in outputs] == [(2,), (8, 1, 128, 2), (8, 1)]
+        functional = torch.ops._C_ascend.npu_avsg_match_functional(*args, **kwargs)
+        assert [t.shape for t in functional] == [t.shape for t in (*outputs, *args[:3])]
+
+
+@pytest.mark.parametrize("mode", ["eager", "functional", "functionalize"])
+def test_avsg_resident_hot_page_zero(mode):
+    opts = {"dtype": torch.int32, "device": "npu"}
+    hot = torch.tensor([[0]], **opts)
+    status = torch.full((1, 256), -1, **opts)
+    indices = torch.full((1, 1, 64), -1, **opts)
+    indices[0, 0, :3] = torch.tensor([0, 7, 127], **opts)
+    original = indices.clone()
+    source = torch.tensor([[1]], **opts)
+    resident = torch.zeros_like(source)
+    length, end = torch.tensor([128], **opts), torch.tensor([1], **opts)
+    ops = torch.ops._C_ascend
+
+    def match(table, state, topk, pages):
+        op = ops.npu_avsg_match_functional if mode == "functional" else ops.npu_avsg_match
+        return op(table, state, topk, source, length, end, selection_topk_block_size=1, resident_table=pages)
+
+    run = torch.func.functionalize(match) if mode == "functionalize" else match
+    for step, page in enumerate((0, 0, 2)):
+        resident.fill_(page)
+        indices.copy_(original)
+        result = run(hot, status, indices, resident)
+        if mode == "functional":
+            assert torch.equal(indices, original)
+            hot, status, indices = result[3:]
+        reuse, mapping, count = result[:3]
+        assert (reuse.item(), count.item()) == [(0, 3), (3, 0), (0, 0)][step]
+        assert indices[0, 0, :3].tolist() == [page * 128 + i for i in (0, 7, 127)]
+        assert indices[0, 0, 3:].eq(-1).all()
+        if not step:
+            assert mapping[0, 0, :3].tolist() == [[128, 0], [135, 7], [255, 127]]
+
+
+@pytest.mark.parametrize("short", ["resident", "status"])
+def test_avsg_resident_requires_batch_rows(short):
+    table = torch.ones((2, 1), dtype=torch.int32, device="npu")
+    state = table.new_full((1 if short == "status" else 2, 256), -1)
+    resident = table[:1] if short == "resident" else table
+    seq = table.new_tensor([1, 2])
+    with pytest.raises(RuntimeError, match="Resident and status tables"):
+        torch.ops._C_ascend.npu_avsg_match(
+            table,
+            state,
+            table.new_full((2, 1, 64), -1),
+            table,
+            seq,
+            seq,
+            selection_topk_block_size=1,
+            resident_table=resident,
         )
-        assert [t.shape for t in outputs] == [(4,), (rows, 1, topk, 2), (rows, 1)]
-        assert all(t.is_meta and t.dtype == torch.int32 for t in outputs)
 
 
-@pytest.mark.parametrize("pitch", [128, 256, 536])
-def test_avsg_decode_mtp_replay(pitch):
-    batch, queries, topk = 4, 4, 128
-    block, slots, channels = 128, 512, 656
-    rows, pages, cols = batch * queries, slots // block, 65
-    options = {"device": "npu", "dtype": torch.int32}
-    state = torch.tensor([2, 0, 1, -1], **options)
-    valid = torch.tensor([12], **options)
-    ends = torch.arange(queries, rows + 1, queries, **options)
-    lengths = torch.full_like(ends, 132)
-    # Use padded row views with nonzero storage offsets. Only the first two source columns are in use.
-    source = torch.ones((batch, cols + 3), **options)[:, 1 : 1 + cols]
-    source[:, :2] = torch.arange(1, 9, **options).view(batch, 2)
-    hot = torch.zeros((batch, pages + 1), **options)[:, 1 : 1 + pages]
-    hot.copy_(torch.arange(1, batch * pages + 1, **options).view(batch, pages))
-    resident = torch.zeros((batch, cols + 1), **options)[:, 1 : 1 + cols]
-    resident[2, 1] = batch * pages + 1
-    status = torch.full((batch, 2 * slots), -1, **options)
-    logical = torch.full((rows, topk + 7), -1, **options)[:, 2 : 2 + topk]
-    logical[:, :7] = torch.tensor([5, -1, 131, 17, 128, 5, 129], **options)
-    selected = torch.empty((rows, 1, topk), **options)
-    gen = torch.Generator().manual_seed(39)
-    main = torch.randint(-120, 121, (10, block, channels), generator=gen, dtype=torch.int8).npu()
-    # Copy consumes logical rows. Check the independent attention stride in selected.
-    cache = torch.full((batch * pages + 2, block, channels), 123, dtype=torch.int8, device="npu")
-    cache[-1].copy_(main[2])
+def test_avsg_resident_mtp_replay():
+    block, topk = 128, 64
+    opts = {"dtype": torch.int32, "device": "npu"}
+    # All resident, partial, all Hot and one empty graph row. Tables are padded views.
+    hot = torch.arange(20, **opts).view(4, 5)[:, :4]
+    source = torch.arange(1, 17, **opts).view(4, 4)[:, :3]
+    resident = torch.zeros((4, 5), **opts)[:, 1:4]
+    resident[0] = torch.tensor([16, 17, 18], **opts)
+    resident[1, 0] = 19
+    status = torch.full((4, 1024), -1, **opts)
+    ends = torch.tensor([4, 8, 12, 12], **opts)
+    lengths = torch.tensor([260, 260, 260, 0], **opts)
+    logical = torch.full((16, 1, topk), -1, **opts)
+    logical[:, 0, :7] = torch.tensor([7, -1, 129, 256, 257, 258, 259], **opts)
+    selected = torch.empty_like(logical)
+    full = torch.randint(
+        -110, 110, (17, block, 656), generator=torch.Generator().manual_seed(SEED), dtype=torch.int8
+    ).npu()
+    cache = torch.full((20, block, 656), 125, device="npu", dtype=torch.int8)
+    cache[16:19].copy_(full[1:4])
+    cache[19].copy_(full[5])
 
     def step():
-        effective, mapping, counts = torch.ops._C_ascend.npu_avsg_match.resident(
-            hot, status, selected, source, lengths, ends, logical, resident, state, valid, pitch, block
+        selected.copy_(logical)
+        reuse, mapping, counts = torch.ops._C_ascend.npu_avsg_match(
+            hot, status, selected, source, lengths, ends, selection_topk_block_size=1, resident_table=resident
         )
-        torch.ops._C_ascend.npu_avsg_copy(cache[:, :, :0], cache, main[:, :, :0], main, effective, mapping, counts)
-        return effective, counts
+        torch.ops._C_ascend.npu_avsg_copy(cache[:, :, :0], cache, full[:, :, :0], full, ends, mapping, counts)
+        return reuse, counts
 
     step()
     graph = torch_npu.npu.NPUGraph()
     with torch_npu.npu.graph(graph):
-        effective, counts = step()
+        reuse, counts = step()
     status.fill_(-1)
-
-    def check():
+    for value in (117, 118):
+        # Reject the three draft positions and reuse them with different payloads.
+        full[11, 1:4].fill_(value)
         graph.replay()
-        assert effective.tolist() == [4, 8, 12, 12]
-        assert torch.all(counts[12:] == 0).item()
-        table, src, sid, local = hot.tolist(), source.tolist(), state.tolist(), resident.tolist()
-        expected = torch.full((rows, topk), -1, dtype=torch.int32)
-        reference = main.cpu()
-        actual = cache.cpu()
-        lengths_cpu = lengths.tolist()
-        for q, indices in enumerate(logical.tolist()[:12]):
-            b, j = divmod(q, queries)
-            cursor = 0
-            for token in indices:
-                if token < 0 or token >= lengths_cpu[b] - queries + j + 1:
-                    continue
-                col, offset = divmod(token, block)
-                # For this short history AVSG uses token IDs as logical slots.
-                page = local[sid[b]][col] or table[b][col]
-                expected[q, cursor] = page * pitch + offset
-                assert torch.equal(actual[page, offset], reference[src[b][col], offset])
-                cursor += 1
-        assert torch.equal(selected[:, 0].cpu(), expected)
-        assert torch.all(actual[0] == 123).item()
-        assert torch.equal(actual[-1], reference[2])
-
-    check()
-    # Reject the three tentative tokens and overwrite position 129.
-    lengths.add_(1)
-    main[4, 1].fill_(122)
-    check()
-    # Notify Match by resetting the two affected state rows before replacing
-    # a Source or Hot page. Batch rows 1 and 2 belong to states 0 and 1.
-    lengths.add_(1)
-    status[:2].fill_(-1)
-    source[1, 0] = 9
-    hot[2, 0] = hot[3, 0]
-    check()
-    lengths.add_(1)
-    main[9, 5].fill_(121)
-    status[0].fill_(-1)  # A new request reuses the same physical pages.
-    check()
-
-
-def test_avsg_decode_resident_eviction():
-    # The first query is beyond the Hot capacity. Check by the actual
-    # returned slot rather than assuming a particular eviction policy.
-    block, pitch, width, channels = 128, 536, 128, 656
-    opts = {"device": "npu", "dtype": torch.int32}
-    src = torch.tensor([[3, 1, 5, 2, 4, 6]], **opts)
-    hot = torch.tensor([[4, 2, 1, 3]], **opts)
-    status = torch.full((1, 2 * 512), -1, **opts)
-    logical = torch.full((4, width), -1, **opts)
-    logical[:, :10] = torch.tensor([2, 641, 129, -7, 278, 642, 278, 640, 643, 602], **opts)
-    physical = torch.empty((4, 1, width), **opts)
-    resident = torch.zeros_like(src)
-    resident[0, 1] = 5
-    owner = torch.zeros(1, **opts)
-    length = torch.tensor([644], **opts)
-    ends = torch.tensor([4], **opts)
-    main = torch.randint(
-        -90, 90, (7, block, channels), generator=torch.Generator().manual_seed(71), dtype=torch.int8
-    ).npu()
-    cache = torch.full((6, block, channels), 123, dtype=torch.int8, device="npu")
-    cache[5].copy_(main[1])
-
-    def check():
-        result = torch.ops._C_ascend.npu_avsg_match.resident(
-            hot, status, physical, src, length, ends, logical, resident, owner, ends, pitch, block
-        )
-        torch.ops._C_ascend.npu_avsg_copy(cache[:, :, :0], cache, main[:, :, :0], main, *result)
-        actual, reference = cache.cpu(), main.cpu()
-        rows, source, local = physical[:, 0].tolist(), src[0].tolist(), resident[0].tolist()
-        kv_length = length.item()
-        for q, tokens in enumerate(logical.tolist()):
-            expected = [i for i in tokens if 0 <= i < kv_length - 3 + q]
-            assert rows[q][len(expected) :] == [-1] * (width - len(expected))
-            for token, index in zip(expected, rows[q]):
+        assert reuse[0].item() == reuse[-1].item() == 0
+        assert counts[:4].sum().item() == counts[12:].sum().item() == 0
+        assert torch.all(selected[12:] == -1).item()
+        assert torch.all(status[-1] == -1).item()
+        actual, reference = cache.cpu().flatten(0, 1), full.cpu().flatten(0, 1)
+        for row, output in enumerate(selected.cpu()[:12, 0]):
+            b, q = divmod(row, 4)
+            tokens = [7, 129, 256, 257, 258, 259][: 3 + q]
+            for token, dst in zip(tokens, output.tolist()):
                 page, offset = divmod(token, block)
-                dst, pos = divmod(index, pitch)
-                assert 0 < dst <= 5 and pos < block
-                assert (dst == 5) == (local[page] == 5)
-                assert torch.equal(reference[source[page], offset], actual[dst, pos])
-        assert torch.equal(actual[5], reference[1])
-        assert torch.all(actual[0] == 123).item()
-
-    check()
-    # Reject the speculative tail. A newly nonresident page must now use Hot.
-    length.add_(1)
-    main[6, 1].fill_(122)
-    resident.zero_()
-    check()
-    # An APC hit can map an unchanged logical page back to Resident.
-    length.add_(1)
-    resident[0, 1] = 5
-    check()
+                if resident[b, page].item() > 0:
+                    assert dst == resident[b, page].item() * block + offset
+                else:
+                    assert dst // block in hot[b].tolist()
+                assert torch.equal(actual[dst], reference[source[b, page].item() * block + offset])
+            assert output[len(tokens) :].eq(-1).all()
 
 
 @pytest.mark.parametrize(

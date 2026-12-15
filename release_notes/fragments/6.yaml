@@ -2,6 +2,5 @@ pr: 6
 entries:
   - category: feature
     text: >-
-      Use `torch.ops._C_ascend.npu_avsg_match.resident` to resolve resident KV
-      rows and plan Hot cache fills in one call. It preserves the order of valid
-      TopK entries and excludes padded queries from Copy.
+      Pass `resident_table` to AVSG Match to resolve resident KV and Hot
+      rows in place. The copy plan includes only Hot misses.
