@@ -122,12 +122,21 @@ number of query rows including graph padding, `P` the KV block size, and
 
 Page tables and logical indices may have a larger row stride with contiguous columns.
 Keep the length and state vectors contiguous. Use powers of two for `P`
-and `S`, with `S <= 8192`. Use up to four queries per request, `K` a multiple
+and `S`, with `S <= 32768`. Use up to four queries per request, `K` a multiple
 of 64 up to 2048 that divides `S`, and enough slots for all queries in a request.
-`F * P` must fit in 24 bits. Both tables, state and scratch must fit in the unified buffer.
+`F * P` must fit in 24 bits. The page tables, per-core state and scratch
+must fit in the unified buffer, including space for the 8,192-slot fallback
+when sharding is active.
 
-Initialize all hash rows to `-1`. Before reusing a state ID, clear its row in
-every group, including on resume with the same page IDs. Also clear it before
+For 8,192 slots and above, Match partitions the persistent token-to-slot hash
+by the capacity of the status tensor. Keep this capacity fixed across graph
+sizes. If a shard cannot hold all the rows needed in one step, only that request
+switches to a single 8,192-slot table until its state is reset. This can reduce
+the usable capacity of a larger Hot cache.
+
+Initialize all hash rows to `-1`, including after upgrading from an earlier
+status layout. Before reusing a state ID, clear its row in every group,
+including on resume with the same page IDs. Also clear it before
 replaying an earlier prefix or replacing bound pages without preserving their
 contents. Batch reordering, appending pages and normal speculative rejection
 preserve the row. The operator does not track page ownership.

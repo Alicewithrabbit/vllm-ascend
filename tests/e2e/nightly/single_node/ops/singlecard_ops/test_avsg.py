@@ -125,6 +125,45 @@ def test_avsg_resident_meta():
         assert all(t.is_meta and t.dtype == torch.int32 for t in outputs)
 
 
+@pytest.mark.parametrize("batch,slots", [(1, 8192), (32, 8192), (1, 16384), (1, 32768)])
+def test_avsg_reuse_after_topk_permutation(batch, slots):
+    """A fitting working set must survive collisions and changes in TopK order."""
+    block, topk, queries, cols = 128, 2048, 4, 1024
+    rows, pages = batch * queries, slots // block
+    opts = {"device": "npu", "dtype": torch.int32}
+    source = torch.arange(1, batch * cols + 1, **opts).view(batch, cols)
+    hot = torch.arange(1, batch * pages + 1, **opts).view(batch, pages)
+    resident = torch.zeros_like(source)
+    state = torch.arange(batch, **opts)
+    status = torch.full((batch, 2 * slots), -1, **opts)
+    ends = torch.arange(queries, rows + 1, queries, **opts)
+    lengths = torch.full_like(ends, cols * block)
+    selected = torch.empty((rows, 1, topk), **opts)
+    if batch == 1:
+        # Four disjoint queries fill 8K and can overflow a single shard.
+        order = torch.randperm(cols * block - queries, generator=torch.Generator().manual_seed(SEED))
+        tokens = order[: rows * topk].view(rows, topk)
+    else:
+        # Sixteen distinct tokens share each of the original low-bit bucket indices.
+        i = torch.arange(topk)
+        tokens = (i % block + (i // block) * slots).repeat(rows, 1)
+    cache = torch.full(((batch * pages + 1) * block,), -1, dtype=torch.int64)
+    for step in range(2):
+        logical = tokens.roll(step * 17, dims=1)
+        _, pairs, counts = torch.ops._C_ascend.npu_avsg_match.resident(
+            hot, status, selected, source, lengths, ends, logical.to(**opts), resident, state, ends[-1:], block, block
+        )
+        valid = torch.arange(topk) < counts.cpu().view(rows, 1)
+        src, dst = pairs.cpu().view(rows, topk, 2)[valid].long().unbind(1)
+        assert counts.sum().item() == len(dst) == (0 if step else batch * tokens.unique().numel())
+        assert dst.unique().numel() == len(dst) and (dst >= block).all()
+        cache[dst] = src
+        expected = logical + (torch.arange(rows)[:, None] // queries * cols + 1) * block
+        positions = selected.cpu().view(rows, topk).long()
+        assert (positions >= block).all()
+        assert torch.equal(cache[positions], expected)
+
+
 @pytest.mark.parametrize("pitch", [128, 256, 536])
 def test_avsg_decode_mtp_replay(pitch):
     batch, queries, topk = 4, 4, 128
