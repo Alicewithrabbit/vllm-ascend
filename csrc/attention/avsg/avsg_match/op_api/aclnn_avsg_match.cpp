@@ -61,17 +61,16 @@ aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     uint64_t* workspaceSize,
     aclOpExecutor** executor)
 {
-    return aclnnAvsgMatchV2GetWorkspaceSize(selectionKvBlockTable, selectionKvBlockStatus, selectionTopkIndices,
-        fullKvBlockTable, fullKvActualSeq, fullQActualSeq, nullptr, nullptr, nullptr, nullptr,
-        selectionTopkBlockSize, kvBlockSize, 0, outSelectionKvActualSeq, outStageTwoCopyMapping,
+    return aclnnAvsgMatchV3GetWorkspaceSize(selectionKvBlockTable, selectionKvBlockStatus, selectionTopkIndices,
+        fullKvBlockTable, fullKvActualSeq, fullQActualSeq, selectionTopkBlockSize, kvBlockSize,
+        nullptr, outSelectionKvActualSeq, outStageTwoCopyMapping,
         outStageTwoCopyCount, workspaceSize, executor);
 }
 
-aclnnStatus aclnnAvsgMatchV2GetWorkspaceSize(
+aclnnStatus aclnnAvsgMatchV3GetWorkspaceSize(
     aclTensor* selectionKvBlockTable, aclTensor* selectionKvBlockStatus, aclTensor* selectionTopkIndices,
     const aclTensor* fullKvBlockTable, const aclTensor* fullKvActualSeq, const aclTensor* fullQActualSeq,
-    const aclTensor* logicalIndices, const aclTensor* residentTable, const aclTensor* requestState,
-    const aclTensor* validRows, int64_t selectionTopkBlockSize, int64_t kvBlockSize, int64_t attentionBlockStride,
+    int64_t selectionTopkBlockSize, int64_t kvBlockSize, const aclTensor* residentTable,
     aclTensor* outSelectionKvActualSeq, aclTensor* outStageTwoCopyMapping, aclTensor* outStageTwoCopyCount,
     uint64_t* workspaceSize, aclOpExecutor** executor)
 {
@@ -87,12 +86,10 @@ aclnnStatus aclnnAvsgMatchV2GetWorkspaceSize(
     OP_CHECK(selectionTopkBlockSize > 0 && kvBlockSize > 0,
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "block sizes must be positive."), return ACLNN_ERR_PARAM_INVALID);
 
-    if (attentionBlockStride != 0 || logicalIndices || residentTable || requestState || validRows) {
-        CHECK_RET(logicalIndices && residentTable && requestState && validRows, ACLNN_ERR_PARAM_NULLPTR);
-        CHECK_RET(attentionBlockStride >= kvBlockSize, ACLNN_ERR_PARAM_INVALID);
+    if (residentTable) {
         OP_CHECK(IsContiguous(selectionKvBlockStatus) && IsContiguous(selectionTopkIndices) &&
-            IsContiguous(fullKvActualSeq) && IsContiguous(fullQActualSeq) && IsContiguous(requestState),
-            OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Resident Match requires dense state, lengths and output."),
+            IsContiguous(fullKvActualSeq) && IsContiguous(fullQActualSeq),
+            OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Resident Match requires dense indices, state and lengths."),
             return ACLNN_ERR_PARAM_INVALID);
     }
     UniqueExecutor uniqueExecutor = CREATE_EXECUTOR();
@@ -103,8 +100,7 @@ aclnnStatus aclnnAvsgMatchV2GetWorkspaceSize(
     auto results = l0op::AvsgMatch(
         selectionKvBlockTable, selectionKvBlockStatus,
         selectionTopkIndices, fullKvBlockTable, fullKvActualSeq, fullQActualSeq,
-        selectionTopkBlockSize, kvBlockSize, logicalIndices, residentTable, requestState, validRows,
-        attentionBlockStride, executorInst);
+        selectionTopkBlockSize, kvBlockSize, residentTable, executorInst);
     CHECK_RET(results.outSelectionKvActualSeq != nullptr && results.stageTwoCopyMapping != nullptr &&
         results.stageTwoCopyCount != nullptr, ACLNN_ERR_INNER_NULLPTR);
 
@@ -129,7 +125,7 @@ aclnnStatus aclnnAvsgMatch(
     return CommonOpExecutorRun(workspace, workspaceSize, executor, stream); // CommonOpExecutorRun 是框架提供的通用执行函数
 }
 
-aclnnStatus aclnnAvsgMatchV2(
+aclnnStatus aclnnAvsgMatchV3(
     void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream)
 {
     return aclnnAvsgMatch(workspace, workspaceSize, executor, stream);

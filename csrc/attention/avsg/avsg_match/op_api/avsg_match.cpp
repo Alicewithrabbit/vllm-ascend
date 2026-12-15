@@ -63,16 +63,11 @@ AvsgMatchOutputs AvsgMatch(
     const aclTensor* fullQActualSeq,
     int64_t selectionTopkBlockSize,
     int64_t kvBlockSize,
-    const aclTensor* logicalIndices, const aclTensor* residentTable, const aclTensor* requestState,
-    const aclTensor* validRows, int64_t attentionBlockStride,
+    const aclTensor* residentTable,
     aclOpExecutor* executor)
 {
     L0_DFX(AvsgMatch, selectionKvBlockTable, selectionKvBlockStatus, selectionTopkIndices,
         fullKvBlockTable, fullKvActualSeq, fullQActualSeq, selectionTopkBlockSize, kvBlockSize);
-    const auto* logicalView = WrapViewTensor(logicalIndices, executor);
-    const auto* residentView = WrapViewTensor(residentTable, executor);
-    const auto* stateView = WrapViewTensor(requestState, executor);
-    const auto* validView = WrapViewTensor(validRows, executor);
     AvsgMatchOutputs nullResult = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 
     // 使用 CreateView 封装 view 信息，让 tiling 层能获取到正确的 view shape 和 stride
@@ -82,11 +77,11 @@ AvsgMatchOutputs AvsgMatch(
     const aclTensor* wrappedFulKvBlkT = WrapViewTensor(fullKvBlockTable, executor);
     const aclTensor* wrappedFulKvActSeq = WrapViewTensor(fullKvActualSeq, executor);
     const aclTensor* wrappedFulQActSeq = WrapViewTensor(fullQActualSeq, executor);
+    const aclTensor* residentView = WrapViewTensor(residentTable, executor);
 
     OP_CHECK(wrappedSelKvBlkT != nullptr && wrappedSelKvBlkSt != nullptr &&
              wrappedSelTopKIn != nullptr && wrappedFulKvBlkT != nullptr &&
-             wrappedFulKvActSeq != nullptr && wrappedFulQActSeq != nullptr &&
-             (attentionBlockStride == 0 || (logicalView && residentView && stateView && validView)),
+             wrappedFulKvActSeq != nullptr && wrappedFulQActSeq != nullptr && (!residentTable || residentView),
         OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "WrapViewTensor failed."),
         return nullResult);
 
@@ -109,8 +104,8 @@ AvsgMatchOutputs AvsgMatch(
     // 注意：形状和 stride 信息通过 wrapped tensor 传递，tiling 层使用 GetOriginShape() 和 GetInputStride() 获取
     auto ret = INFER_SHAPE(AvsgMatch,
         OP_INPUT(wrappedSelKvBlkT, wrappedSelKvBlkSt, wrappedSelTopKIn, wrappedFulKvBlkT,
-                 wrappedFulKvActSeq, wrappedFulQActSeq, logicalView, residentView, stateView, validView),
-        OP_ATTR(selectionTopkBlockSize, kvBlockSize, attentionBlockStride),
+                 wrappedFulKvActSeq, wrappedFulQActSeq, residentView),
+        OP_ATTR(selectionTopkBlockSize, kvBlockSize),
         OP_OUTPUT(selectionKvBlockTable, selectionKvBlockStatus, outSelKvActualSeq,
                   stageTwoCopyMapping, stageTwoCopyCount, selectionTopkIndices));
     OP_CHECK(ret == ACLNN_SUCCESS,
@@ -124,8 +119,8 @@ AvsgMatchOutputs AvsgMatch(
     // CANN约定：ADD_TO_LAUNCHER_LIST_AICORE(算子名, ...)  →  触发 op_host/*_tiling.cpp 中的 tiling 计算
     auto retAicore = ADD_TO_LAUNCHER_LIST_AICORE(AvsgMatch,
         OP_INPUT(wrappedSelKvBlkT, wrappedSelKvBlkSt, wrappedSelTopKIn, wrappedFulKvBlkT,
-                 wrappedFulKvActSeq, wrappedFulQActSeq, logicalView, residentView, stateView, validView),
-        OP_ATTR(selectionTopkBlockSize, kvBlockSize, attentionBlockStride),
+                 wrappedFulKvActSeq, wrappedFulQActSeq, residentView),
+        OP_ATTR(selectionTopkBlockSize, kvBlockSize),
         OP_OUTPUT(selectionKvBlockTable, selectionKvBlockStatus, outSelKvActualSeq,
                   stageTwoCopyMapping, stageTwoCopyCount, selectionTopkIndices));
     OP_CHECK(retAicore == ACLNN_SUCCESS,

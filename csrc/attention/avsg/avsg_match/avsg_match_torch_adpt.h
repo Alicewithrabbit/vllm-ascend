@@ -16,36 +16,31 @@ namespace vllm_ascend::avsg {
 
 inline MatchOutputs match(const at::Tensor& table, const at::Tensor& status, const at::Tensor& indices,
     const at::Tensor& full_table, const at::Tensor& kv_seq, const at::Tensor& q_seq,
-    int64_t selection_topk_block_size, int64_t kv_block_size)
+    int64_t selection_topk_block_size, int64_t kv_block_size,
+    const std::optional<at::Tensor>& resident_table)
 {
     auto outputs = allocate_match_outputs(indices, kv_seq);
+    if (resident_table) {
+        EXEC_NPU_CMD(aclnnAvsgMatchV3, table, status, indices, full_table, kv_seq, q_seq,
+            selection_topk_block_size, kv_block_size, *resident_table,
+            std::get<0>(outputs), std::get<1>(outputs), std::get<2>(outputs));
+        return outputs;
+    }
     EXEC_NPU_CMD(aclnnAvsgMatch, table, status, indices, full_table, kv_seq, q_seq,
         selection_topk_block_size, kv_block_size, std::get<0>(outputs), std::get<1>(outputs), std::get<2>(outputs));
     return outputs;
 }
 
-inline MatchOutputs match_resident(const at::Tensor& hot_table, const at::Tensor& status, const at::Tensor& selected,
-    const at::Tensor& source_table, const at::Tensor& kv_lengths, const at::Tensor& query_ends,
-    const at::Tensor& logical_indices, const at::Tensor& resident_table, const at::Tensor& request_state,
-    const at::Tensor& valid_rows, int64_t attention_block_stride, int64_t kv_block_size)
-{
-    auto outputs = allocate_match_outputs(selected, kv_lengths);
-    constexpr int64_t selection_block_size = 1;
-    EXEC_NPU_CMD(aclnnAvsgMatchV2, hot_table, status, selected, source_table, kv_lengths, query_ends,
-        logical_indices, resident_table, request_state, valid_rows, selection_block_size, kv_block_size,
-        attention_block_stride, std::get<0>(outputs), std::get<1>(outputs), std::get<2>(outputs));
-    return outputs;
-}
-
 inline FunctionalMatchOutputs match_functional(const at::Tensor& table, const at::Tensor& status,
     const at::Tensor& indices, const at::Tensor& full_table, const at::Tensor& kv_seq,
-    const at::Tensor& q_seq, int64_t selection_topk_block_size, int64_t kv_block_size)
+    const at::Tensor& q_seq, int64_t selection_topk_block_size, int64_t kv_block_size,
+    const std::optional<at::Tensor>& resident_table)
 {
     auto next_table = table.clone();
     auto next_status = status.clone();
     auto next_indices = indices.clone();
     auto outputs = match(next_table, next_status, next_indices, full_table, kv_seq, q_seq,
-        selection_topk_block_size, kv_block_size);
+        selection_topk_block_size, kv_block_size, resident_table);
     return std::tuple_cat(std::move(outputs),
         std::make_tuple(std::move(next_table), std::move(next_status), std::move(next_indices)));
 }

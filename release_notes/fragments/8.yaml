@@ -1,8 +1,0 @@
-pr: 8
-entries:
-  - category: performance
-    text: >-
-      `npu_avsg_match.resident` now supports up to 32,768 Hot slots per request.
-      On one A2 with MTP3, batch 8, 8,192 slots and 30% TopK turnover, fewer
-      redundant refills reduced Match plus one layer of Copy by 47.6% compared
-      with bounded probing. Reset cached status rows to `-1` when upgrading.
