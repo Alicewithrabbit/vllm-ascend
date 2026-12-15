@@ -1,6 +1,0 @@
-pr: 6
-entries:
-  - category: feature
-    text: >-
-      Pass `resident_table` to AVSG Match to resolve resident KV and Hot
-      rows in place. The copy plan includes only Hot misses.
