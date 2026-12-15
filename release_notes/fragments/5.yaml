@@ -1,6 +1,0 @@
-pr: 5
-entries:
-  - category: feature
-    text: >-
-      In-place AVSG Copy supports interleaved destination pages with
-      independent KV and RoPE page strides and packed rows.
