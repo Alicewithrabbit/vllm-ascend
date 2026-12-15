@@ -35,5 +35,5 @@ extern "C" __global__ __aicore__ void avsg_match(
         full_kv_block_table, full_kv_actual_seq, full_q_actual_seq, selection_kv_actual_seq,
         stage_two_copy_mapping, stage_two_copy_count);
     op.BindResident(logical_indices, resident_table, request_state, valid_rows);
-    op.Process();
+    op.Process(workspace);
 }

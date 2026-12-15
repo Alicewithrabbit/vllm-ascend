@@ -124,8 +124,8 @@ ge::graphStatus AvsgMatchTiling::GetSelBlockTable()
         OPS_LOG_E(context_->GetNodeName(), "selection_kv_block_status dim:%lu should be 2.", dimsN),
         return ge::GRAPH_FAILED);
     tilingData_.set_hotStride(tilingData_.get_selMaxBlockNum());
-    OPS_ERR_IF(tilingData_.get_attentionBlockStride() != 0 && selKvBlkTInShape.GetDim(1) > 8192 / kvBlockSize_,
-        OPS_LOG_E(context_->GetNodeName(), "Hot capacity exceeds 8192."), return ge::GRAPH_FAILED);
+    OPS_ERR_IF(tilingData_.get_attentionBlockStride() != 0 && selKvBlkTInShape.GetDim(1) > 32768 / kvBlockSize_,
+        OPS_LOG_E(context_->GetNodeName(), "Hot capacity exceeds 32768."), return ge::GRAPH_FAILED);
     stateSize_ = selKvBlkStShape.GetDim(CONST1) / CONST2;
     // Hash slot extraction and probing use statesize - 1 as a bit mask.
     OPS_ERR_IF(stateSize_ <= 0 || (stateSize_ & (stateSize_ - 1)) != 0,
@@ -357,13 +357,21 @@ ge::graphStatus AvsgMatchTiling::DoOpTiling()
     tilingData_.set_stageOneMainCoreBsLoopNum(bsCoreFactor);
     tilingData_.set_stageOneTailCoreBsLoopNum(tailCoreBsFactor);
 
+    int64_t parts = 1;
+    if (tilingData_.get_attentionBlockStride() && stateSize_ >= 8192) {
+        const auto rows = context_->GetRequiredInputShape(SEL_KV_BLOCK_STAT_IDX)->GetOriginShape().GetDim(0); // Graph invariant.
+        parts = stateSize_ / 8192;
+        while (stateSize_ / parts > MAX_TOPK_NUM && 2 * parts <= coreNum_ / rows) parts *= 2;
+        tilingData_.set_statesize(stateSize_ / parts);
+        stateSize_ = 8192; // UB must also fit a request which overflows one shard.
+    }
     const int64_t topkUb = CeilAlign(topk_ * static_cast<int64_t>(sizeof(int32_t)), ubBlockSize_);
     const int64_t statusUb = CeilAlign(stateSize_ * 2 * static_cast<int64_t>(sizeof(int32_t)), ubBlockSize_);
     const int64_t seqUb = CeilAlign(bsCoreFactor * static_cast<int64_t>(sizeof(int32_t)), ubBlockSize_);
     const int64_t scratch = tilingData_.get_attentionBlockStride() ? ResidentScratchBytes() : 0;
     OPS_ERR_IF(topkUb + statusUb + seqUb + scratch >= ubSize_,
         OPS_LOG_E(context_->GetNodeName(), "StageOne UB is insufficient."), return ge::GRAPH_FAILED);
-    context_->SetBlockDim(bsCoreNum);
+    context_->SetBlockDim(bsCoreNum * std::min(parts, coreNum_ / bsCoreNum));
     tilingKey_ = 0;
     return ge::GRAPH_SUCCESS;
 }
@@ -382,6 +390,8 @@ ge::graphStatus AvsgMatchTiling::PostTiling()
     auto ascendcPlatform = platform_ascendc:: PlatformAscendC(context_->GetPlatformInfo());
     uint32_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
     workspaces[0] = sysWorkspaceSize;
+    const int64_t parts = tilingData_.get_selMaxBlockNum() * kvBlockSize_ / tilingData_.get_statesize();
+    if (parts > 1) workspaces[0] += parts * (3 * t_ * topk_ + CeilAlign<int64_t>(t_, 8)) * sizeof(int32_t);
     OPS_ERR_IF(context_->GetRawTilingData() == nullptr,
         OPS_LOG_E(context_->GetNodeName(), "get tiling data nullptr."), return ge::GRAPH_FAILED);
     tilingData_.SaveToBuffer(context_->GetRawTilingData()->GetData(), context_->GetRawTilingData()->GetCapacity());

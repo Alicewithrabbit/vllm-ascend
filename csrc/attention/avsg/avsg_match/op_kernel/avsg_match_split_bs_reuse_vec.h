@@ -83,7 +83,7 @@ public:
         GM_ADDR selection_kv_actual_seq, GM_ADDR stage_two_copy_mapping, GM_ADDR stage_two_copy_count)
     {
 
-        blkIdx_ = GetBlockIdx();
+        blkIdx_ = GetBlockIdx() / lanes_;
         if (blkIdx_ >= tiling_->stageOneUsedCoreNum) {
             return;
         }
@@ -151,12 +151,172 @@ public:
         activeEnd_ = last < 0 ? 0 : GetActualQSeqLen(last);
     }
 
-    __aicore__ inline void Process()
+    // Even links are bucket heads, odd links are per-slot successors. Link 0 holds the cursor and overflow flag.
+    __aicore__ inline int Bucket(int token, int size) {
+        return 2 * Std::max(1, int((token ^ ((token >> 13) * 5063U)) & (size - 1)));
+    }
+
+    __aicore__ inline void Erase(__ubuf__ int16_t* links, __ubuf__ int32_t* keys, int size, int token, int known = -1) {
+        int ptr = Bucket(token, size);
+        while (links[ptr] >= 0 && (known >= 0 ? links[ptr] != known : (keys[links[ptr]] & HASH_INDEX_MASK) != token))
+            ptr = 2 * links[ptr] + 1;
+        if (links[ptr] < 0) return;
+        if (known < 0) keys[links[ptr]] = INVALID_SLOT;
+        links[ptr] = links[2 * links[ptr] + 1];
+    }
+
+    __aicore__ inline void MatchShard(TempBufferCursor work, int batch, int shard, int begin, int end, int first,
+        GlobalTensor<int32_t> rows, GlobalTensor<int32_t> moves, LocalTensor<int32_t> counts, LocalTensor<int32_t> ids)
+    {
+        const int k = tiling_->topk, size = shard < 0 ? 8192 : tiling_->statesize;
+        const int offset = Std::max(0, shard) * size, state = stateGm_.GetValue(batch);
+        auto base = selKvBlockStatusGm_[2 * (int64_t(state) * poolSize_ + offset)], saved = selTopKIndicesGm_;
+        selTopKIndicesGm_ = rows;
+        const int start = PrepareDecodeTopK(state, first, begin, end, work);
+        selTopKIndicesGm_ = saved;
+        for (int q = begin; q < start; ++q) counts.SetValue(q - begin, 0);
+        auto cache = work.Alloc<int32_t>(2 * size), keys = cache[size];
+        if (shard == -1) AscendC::Duplicate(cache, INVALID_SLOT, 2 * size);
+        else DataCopy(cache, base, 2 * size);
+        LocalTensor<int32_t> source, hot;
+        LoadBlockTables(work, batch, source, hot);
+        const int shift = tiling_->selKvBlockSizeLog2, mask = tiling_->selKvBlockSize - 1;
+        auto copy = work.Alloc<int32_t>(2 * k), memo = work.Alloc<int32_t>(8192);
+        AscendC::Duplicate(memo, INT32_MAX, 8192);
+        auto indices = work.Current(), tokens = indices[k], hash = tokens[k];
+        auto owned = hash[k].ReinterpretCast<uint8_t>(), pending = owned[CeilAlign(k / 8, 32)];
+        auto* tags = reinterpret_cast<__ubuf__ int32_t*>(keys.GetPhyAddr());
+        auto* links = reinterpret_cast<__ubuf__ int16_t*>(cache.GetPhyAddr());
+        PipeBarrier<PIPE_ALL>();
+        int cursor = links[0] & (size - 1), limit = cursor + 2 * size;
+        for (int q = start; q < end; ++q) {
+            DataCopy(ids, rows[q * k], k);
+            PipeBarrier<PIPE_ALL>();
+            AscendC::Muls(hash, ids, shard < 0 || parts_ == 1 ? 0 : static_cast<int32_t>(0x9e3779b1U), k);
+            PipeBarrier<PIPE_V>();
+            auto bits = hash.ReinterpretCast<uint32_t>();
+            AscendC::ShiftRight(bits, bits, uint32_t(__builtin_clz(Std::max(parts_ - 1, 1))), k);
+            PipeBarrier<PIPE_V>();
+            CompareEq(owned, hash, Std::max(shard, 0), k);
+            // For fixed high 11 bits, (71 * low13 + high11) mod 8192 is a permutation. Match high bits too.
+            AscendC::Muls(hash, ids, int32_t(MEMO_MIX), k);
+            AscendC::ShiftRight(indices, ids, 13, k);
+            PipeBarrier<PIPE_V>();
+            AscendC::ShiftRight(bits, bits, 19U, k);
+            PipeBarrier<PIPE_V>();
+            AscendC::ShiftLeft(hash, hash, 2, k);
+            PipeBarrier<PIPE_V>();
+            AscendC::Gather(copy, memo, bits, 0, k);
+            PipeBarrier<PIPE_V>();
+            AscendC::ShiftRight(hash, copy, 15, k);
+            PipeBarrier<PIPE_V>();
+            CompareNe(pending, hash, indices, k);
+            BitwiseModPowerOfTwo(copy, 32768, work, k);
+            AscendC::And(owned.ReinterpretCast<uint16_t>(), owned.ReinterpretCast<uint16_t>(),
+                pending.ReinterpretCast<uint16_t>(), k / 16);
+            PipeBarrier<PIPE_V>();
+            uint64_t todo = 0;
+            GatherByBitMask(tokens, owned, ids, todo, k);
+            AscendC::CreateVecIndex(hash, 0, k);
+            PipeBarrier<PIPE_V>();
+            GatherByBitMask(indices, owned, hash, todo, k);
+            AscendC::Mins(hash, ids, -1, k);
+            PipeBarrier<PIPE_V>();
+            AscendC::Select(ids.ReinterpretCast<float>(), pending, hash.ReinterpretCast<float>(),
+                copy.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, k);
+            SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+            int n = 0;
+            for (int j = 0; j < int(todo); ++j) {
+                int token = tokens.GetValue(j), i = indices.GetValue(j);
+                if (token < 0) continue;
+                int head = Bucket(token, size), slot = links[head];
+                while (slot >= 0 && (tags[slot] & HASH_INDEX_MASK) != token) slot = links[2 * slot + 1];
+                if (slot < 0) {
+                    // First spare last step's hits, then relax that rule. Never evict a current hit.
+                    while (cursor < limit && (tags[cursor & (size - 1)] >> 24) > int(cursor >= limit - size)) ++cursor;
+                    if (cursor == limit) return counts.SetValue(0, -1);
+                    slot = cursor++ & (size - 1);
+                    int old = tags[slot] & HASH_INDEX_MASK;
+                    if (old != HASH_INDEX_MASK) Erase(links, tags, size, old, slot);
+                    links[2 * slot + 1] = links[head];
+                    links[head] = slot;
+                    copy.SetValue(2 * n, (source.GetValue(token >> shift) << shift) + (token & mask));
+                    copy.SetValue(2 * n + 1, (hot.GetValue((slot + offset) >> shift) << shift) + ((slot + offset) & mask));
+                    ++n;
+                }
+                tags[slot] = token | (2 << RECORD_SHIFT_BITS);
+                memo.SetValue((token * MEMO_MIX) >> 19, ((token >> 13) << 15) | (slot + offset));
+                ids.SetValue(i, slot + offset);
+            }
+            counts.SetValue(q - begin, n);
+            PipeBarrier<PIPE_ALL>();
+            if (n) DataCopyPad(moves[2 * q * k], copy, DataCopyExtParams{1, uint32_t(n * 8), 0, 0, 0});
+            MapRows<false>(ids, hot, tiling_->selMaxBlockNum, work);
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(rows[q * k], ids, k);
+            PipeBarrier<PIPE_ALL>();
+        }
+        links[0] = (cursor & (size - 1)) | (shard < 0 ? 0x4000 : 0);
+        for (int t = first + 1; t < first + end - begin; ++t) Erase(links, tags, size, t);
+        PipeBarrier<PIPE_ALL>();
+        AscendC::ShiftRight(memo, keys, 25, size);
+        PipeBarrier<PIPE_V>();
+        StripRecord(keys, keys, size);
+        PackEntry(keys, memo, size);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(base, cache, 2 * size);
+        PipeBarrier<PIPE_ALL>();
+    }
+
+    // A full shard switches only this request to one 8K table. -1 rebuilds it, -2 keeps it until reset.
+    __aicore__ inline void MatchRequest(TempBufferCursor work, int batch, int state, int begin, int end, int first,
+        LocalTensor<int32_t> counts, LocalTensor<int32_t> ids)
+    {
+        if (parts_ == 1) return MatchShard(work, batch, 0, begin, end, first, selTopKIndicesGm_, stageOneCopyMappingGM_, counts, ids);
+        const int64_t k = tiling_->topk, span = tiling_->t * k, pitch = 3 * span + CeilAlign(tiling_->t, int64_t(8));
+        const bool pooled = (selKvBlockStatusGm_.GetValue(int64_t(state) * 2 * poolSize_) & 0xc000) == 0x4000;
+        auto partial = work.Alloc<int32_t>(end - begin);
+        for (int p = lane_; p < parts_; p += lanes_) {
+            auto out = shards_[p * pitch];
+            if (pooled) partial.SetValue(0, -2);
+            else MatchShard(work, batch, p, begin, end, first, out, out[span], partial, ids);
+            PipeBarrier<PIPE_ALL>();
+            DataCopyPad(out[3 * span + begin], partial, DataCopyExtParams{1, uint32_t(4 * (end - begin)), 0, 0, 0});
+            PipeBarrier<PIPE_ALL>();
+        }
+        if (lanes_ > 1) SyncAll();
+        if (lane_) return;
+        auto buffer = work.Current(), pairs = buffer[k];
+        for (int q = begin; q < end; ++q) {
+            int count = 0;
+            AscendC::Duplicate(ids, -1, k);
+            for (int p = 0; p < parts_; ++p) {
+                auto out = shards_[p * pitch];
+                const int n = out.GetValue(3 * span + q);
+                PipeBarrier<PIPE_ALL>();
+                if (n < 0) return MatchShard(work, batch, n, begin, end, first, selTopKIndicesGm_, stageOneCopyMappingGM_, counts, ids);
+                DataCopy(buffer, out[q * k], k);
+                DataCopyExtParams cp{1, uint32_t(n * 8), 0, 0, 0};
+                if (n) DataCopyPad(pairs, out[span + 2 * q * k], cp, DataCopyPadExtParams<int32_t>{});
+                PipeBarrier<PIPE_ALL>();
+                AscendC::Max(ids, ids, buffer, k);
+                if (n) DataCopyPad(stageOneCopyMappingGM_[2 * (q * k + count)], pairs, cp);
+                count += n;
+            }
+            PipeBarrier<PIPE_ALL>();
+            CopyOutTopKIndices(q, ids);
+            counts.SetValue(q - begin, count);
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+
+    __aicore__ inline void Process(GM_ADDR workspace)
     {
         if (blkIdx_ >= tiling_->stageOneUsedCoreNum) {
             return;
         }
 
+        if (parts_ > 1) shards_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(GetUserWorkspace(workspace)));
         StageOne();
     }
 
@@ -1048,7 +1208,7 @@ private:
 
     __aicore__ inline void ClearPadding(int32_t begin, int32_t end)
     {
-        if (begin >= end) {
+        if (lane_ || begin >= end) {
             return;
         }
         auto ids = selTopKIdxQue_.AllocTensor<int32_t>();
@@ -1100,10 +1260,20 @@ private:
             const int32_t statusRow = useResident_ ? stateGm_.GetValue(globalBatchId) : globalBatchId;
             if (useResident_) {
                 if (curFullQSeqLen <= 0 || curFullKvSeqModify < 0 || statusRow < 0 ||
+                    (poolSize_ >= 8192 && curFullQSeqLen * tiling_->topk > 8192) ||
                     statusRow >= tiling_->residentRows ||
                     curFullKvSeqLen > tiling_->fullMaxBlockNum * tiling_->fullKvBlockSize) {
                     selKvActSeqLocal.SetValue(loopIdx, cumQSeqLen);
                     ClearPadding(tOffset, cumQSeqLen);
+                    if (lanes_ > 1) SyncAll();
+                    continue;
+                }
+                if (poolSize_ >= 8192) {
+                    auto ids = selTopKIdxQue_.AllocTensor<int32_t>();
+                    MatchRequest(cursor, globalBatchId, statusRow, tOffset, cumQSeqLen, curFullKvSeqModify,
+                        mismatchNumLocal[tOffset - gmStart], ids);
+                    selTopKIdxQue_.FreeTensor(ids);
+                    selKvActSeqLocal.SetValue(loopIdx, cumQSeqLen);
                     continue;
                 }
                 tOffset = PrepareDecodeTopK(statusRow, curFullKvSeqModify, tOffset, cumQSeqLen, cursor);
@@ -1173,6 +1343,7 @@ private:
             CopyOutState(statusRow, statusLocal);
             SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
         }
+        if (lane_ != 0) return;
         if (gmEnd > gmStart) {
             CopyOutMismatchNum(gmStart, mismatchNumLocal, (gmEnd - gmStart) * sizeof(int32_t));
         }
@@ -1231,6 +1402,10 @@ private:
     const AvsgMatchTilingData* tiling_;
 
     // Stage One
+    static constexpr uint32_t MEMO_MIX = (71U << 19) + 64;
+    GlobalTensor<int32_t> shards_;
+    const int lanes_ = GetBlockNum() / Std::max(int64_t(1), tiling_->stageOneUsedCoreNum);
+    const int lane_ = GetBlockIdx() % lanes_;
     int32_t stageOneLoopNum_ = 0;
 
     int32_t blkIdx_ = -1;
@@ -1243,6 +1418,7 @@ private:
     int32_t chunkSize_ = tiling_->topk;
     int32_t poolSize_ = tiling_->selMaxBlockNum * tiling_->selKvBlockSize;
 
+    const int parts_ = poolSize_ / tiling_->statesize;
     constexpr static int64_t HASH_ENTRY_FIELDS = 2;
     constexpr static int64_t MAX_PROBE_RETRIES = 3;
     constexpr static int64_t MAX_RECORD_LIFETIME = 8; // (0~127)
