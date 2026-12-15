@@ -19,8 +19,11 @@ namespace AvsgMatchNs {
 using namespace AscendC;
 
 constexpr int32_t SORT_ELEMENTS_PER_REPEAT = 32;
+constexpr int32_t BITMAP_WORD_SHIFT = 5;
+constexpr uint32_t BITMAP_WORD_BITS = 1U << BITMAP_WORD_SHIFT;
 constexpr int32_t INVALID_SLOT = -1;
 constexpr int32_t MASK_BITS_PER_BYTE = 8;
+constexpr int32_t INT32_VECTOR_LANES = 64;
 constexpr int32_t UB_BLOCK_ALIGN_BYTES = 32;
 
 template <typename U>
@@ -579,7 +582,15 @@ private:
         HashMaskType maskType{true, false};  // match mode
         LocalTensor<int32_t> hashLocal = cursor.Alloc<int32_t>(totalNum);
         LocalTensor<uint8_t> matchMask = cursor.Alloc<uint8_t>(totalNum);
-        ProbeHashTable(hashLocal, matchMask, selTopKIdLocal, hashMapping, cursor.Fork(), totalNum, maskType);
+        auto tmpBuf = cursor.Alloc<int32_t>(totalNum);
+        LocalTensor<int32_t> keys = selTopKIdLocal;
+        if (useResident_) {
+            // Turn every negative tag into the existing -1 padding key without moving the lanes.
+            AscendC::Maxs(tmpBuf, selTopKIdLocal, INVALID_SLOT, totalNum);
+            PipeBarrier<PIPE_V>();
+            keys = tmpBuf;
+        }
+        ProbeHashTable(hashLocal, matchMask, keys, hashMapping, cursor.Fork(), totalNum, maskType);
 
         LocalTensor<int32_t> recordIndex = cursor.Alloc<int32_t>(chunkSize_);
         // Update HashStatus By Match Mask
@@ -589,7 +600,6 @@ private:
         ExtractTopkIndex(recordIndex, recordIndex, cursor.Fork(), totalNum);
 
         // Update Match SelTopkId — V pipe Select replaces S pipe Scatter
-        LocalTensor<int32_t> tmpBuf = cursor.Alloc<int32_t>(totalNum);
         LocalTensor<int32_t> matchIndices= recordIndex; //Reused Ub_
         AscendC::Select(selTopKIdLocal.template ReinterpretCast<float>(), matchMask, recordIndex.template ReinterpretCast<float>(), selTopKIdLocal.template ReinterpretCast<float>(), AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, totalNum);
         AscendC::PipeBarrier<PIPE_V>();
@@ -598,56 +608,209 @@ private:
         // GetMissMatchMask
         AscendC::Not(result.template ReinterpretCast<uint16_t>(), matchMask.template ReinterpretCast<uint16_t>(), totalNum/AscendC::AscendCUtils::GetBitSize(sizeof(uint16_t)));
         AscendC::PipeBarrier<PIPE_V>();
-        // Arithmetic shift gives 0 for live slots and -1 for padding and Resident tags.
-        if (useResident_) {
-            AscendC::ShiftRight(tmpBuf, selTopKIdLocal, 31, totalNum);
-            PipeBarrier<PIPE_V>();
-        }
-        IgnoreInvalidTopk(result, useResident_ ? tmpBuf : selTopKIdLocal, cursor.Fork(), totalNum);
+        IgnoreInvalidTopk(result, keys, cursor.Fork(), totalNum);
         PipeBarrier<PIPE_ALL>();
         AscendC::CreateVecIndex(tmpBuf, 0, totalNum);
         PipeBarrier<PIPE_V>();
         GatherByBitMask(matchIndices, result, tmpBuf, mismatchNum, totalNum);
     }
 
-    __aicore__ inline void RefreshMatchStatus(LocalTensor<int32_t>& hashMapping, TempBufferCursor cursor, int32_t globalTOffset, int32_t numSeqs){
+    // Compare on 910B consumes complete 64-lane int32 repeats. GatherMask below uses
+    // the logical count, so padded comparison bits never enter the compacted output.
+    __aicore__ inline void MarkBitmapBoundaries(LocalTensor<uint8_t> mask, LocalTensor<int32_t> words,
+        LocalTensor<int32_t> neighbors, int32_t compareCount)
+    {
+        AscendC::Compare(mask, words, neighbors, AscendC::CMPMODE::EQ, compareCount);
+        AscendC::PipeBarrier<PIPE_V>();
+        auto mask16 = mask.ReinterpretCast<uint16_t>();
+        AscendC::Not(mask16, mask16, compareCount / 16);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
 
-        HashMaskType maskType{true, false};  // match mode
-        for(int32_t seqId = 0; seqId < numSeqs; seqId++){
-            TempBufferCursor chunkCursor = cursor.Fork();
-            int32_t globalIndex = (globalTOffset+seqId) * tiling_->headnum;
-            CopyInTopKIndices(globalIndex);
-            LocalTensor<int32_t> selTopKIdLocal = selTopKIdxQue_.DeQue<int32_t>();
-            if (useResident_ && LookupResident(selTopKIdLocal, globalIndex, chunkCursor, seqId == resolvedRows_)) {
-                SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
-                CopyOutTopKIndices(globalIndex, selTopKIdLocal);
-                SetWaitFlag<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
-                selTopKIdxQue_.FreeTensor(selTopKIdLocal);
-                ++resolvedRows_;
-                continue;
-            }
+    __aicore__ inline void AggregateBitmapWords(LocalTensor<uint32_t> bitmap, LocalTensor<int32_t> sortedIds,
+        TempBufferCursor cursor, int32_t count)
+    {
+        constexpr int32_t compareLanes = INT32_VECTOR_LANES;
+        constexpr int32_t prefix = BITMAP_WORD_BITS / 2; // Largest look-back in the segmented scan.
+        constexpr int32_t blockWords = UB_BLOCK_ALIGN_BYTES / sizeof(int32_t);
+        const int32_t capacity = CeilAlign(count, SORT_ELEMENTS_PER_REPEAT);
+        const int32_t lanes = CeilAlign(count, compareLanes);
+        const int32_t maskBytes = CeilAlign(lanes / 8, UB_BLOCK_ALIGN_BYTES);
+        // Layout: [prefix | words | sentinel block | values], [neighbor | offsets].
+        // Compare may read padding from values or offsets. Only logical mask
+        // bits are consumed, and Gather writes at most capacity neighbor lanes.
+        auto wordStorage = cursor.Alloc<int32_t>(prefix + 2 * capacity + blockWords);
+        auto neighbor = cursor.Alloc<int32_t>(2 * capacity);
+        auto offsets = neighbor[capacity].ReinterpretCast<uint32_t>();
+        auto mask = cursor.Alloc<uint8_t>(maskBytes);
+        auto words = wordStorage[prefix];
+        auto values = wordStorage[prefix + capacity + blockWords];
+        // Out-of-range look-backs are masked out by the word comparison, so the
+        // preceding word storage also serves as the scan's readable value prefix.
+        auto valueStorage = wordStorage[capacity + blockWords];
 
-            if (seqId < tiling_->bufferedRows) {
-                AscendC::Adds(prepared_[seqId * tiling_->topk], selTopKIdLocal, 0, tiling_->topk);
-                PipeBarrier<PIPE_V>();
-            }
-            LocalTensor<uint8_t> matchMask = chunkCursor.Alloc<uint8_t>(tiling_->topk);
+        AscendC::Duplicate(wordStorage, INVALID_SLOT, prefix + 2 * capacity + blockWords);
+        AscendC::CreateVecIndex(offsets.ReinterpretCast<int32_t>(), 0, capacity);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Adds(words, sortedIds, 0, count);
+        AscendC::ShiftLeft(offsets, offsets, uint32_t{2}, capacity); // Gather uses byte offsets.
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Gather(neighbor, wordStorage, offsets, (prefix - 1) * sizeof(int32_t), capacity);
+        AscendC::PipeBarrier<PIPE_V>();
+        MarkBitmapBoundaries(mask, words, neighbor, lanes);
+        uint64_t uniqueCount = 0;
+        GatherByBitMask(neighbor, mask, words, uniqueCount, count);
 
-            LocalTensor<int32_t> chunkHashLocal = chunkCursor.Alloc<int32_t>(tiling_->topk);
-            LocalTensor<int32_t> recordIndex = chunkCursor.Alloc<int32_t>(tiling_->topk);
-            ProbeHashTable(chunkHashLocal, matchMask, selTopKIdLocal, hashMapping, chunkCursor.Fork(), tiling_->topk, maskType);
-            // Update HashStatus By Match Mask
-            uint64_t validNum = 0;
-            GatherRecordIndexFromHash(recordIndex, chunkHashLocal, hashMapping, chunkCursor.Fork(), tiling_->topk); // Reused Ub_ chunkTopkId
-            // Get Indices
-            LocalTensor<int32_t> matchTopkIdx = chunkCursor.Alloc<int32_t>(tiling_->topk);
-            GatherByBitMask(matchTopkIdx, matchMask, recordIndex, validNum, tiling_->topk);
-            ExtractTopkIndex(matchTopkIdx, matchTopkIdx,
-                chunkCursor.Fork(), validNum);
-            RefreshRecord(matchTopkIdx, hashMapping, chunkCursor.Fork(), static_cast<int32_t>(MAX_RECORD_LIFETIME), validNum);
-            selTopKIdxQue_.FreeTensor(selTopKIdLocal);
+        const int32_t n = static_cast<int32_t>(uniqueCount);
+        const int32_t compareCount = CeilAlign(n, compareLanes);
+        // The sorted input is dead after compaction. Reuse its 32-lane-aligned
+        // allocation as a lookup table, including the unsigned bit-31 pattern.
+        SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+        auto bitTable = sortedIds.ReinterpretCast<uint32_t>();
+        for (uint32_t bit = 0; bit < BITMAP_WORD_BITS; ++bit) {
+            bitTable.SetValue(bit, uint32_t{1} << bit);
+        }
+        SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
+        AscendC::Duplicate(wordStorage, INVALID_SLOT, prefix + capacity + blockWords);
+        AscendC::Duplicate(values, static_cast<int32_t>(BITMAP_WORD_BITS - 1), n);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::ShiftRight(words, neighbor, BITMAP_WORD_SHIFT, n);
+        AscendC::PipeBarrier<PIPE_V>();
+        auto neighbor16 = neighbor.ReinterpretCast<uint16_t>();
+        AscendC::And(neighbor16, neighbor16, values.ReinterpretCast<uint16_t>(), 2 * n);
+        AscendC::PipeBarrier<PIPE_V>();
+        auto bitOffsets = neighbor.ReinterpretCast<uint32_t>();
+        AscendC::ShiftLeft(bitOffsets, bitOffsets, uint32_t{2}, n);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Gather(values, sortedIds, bitOffsets, 0, n);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        // After deduplication a word has at most 32 entries with disjoint bits.
+        // At each distance, only add the previous partial sum within the same word.
+        for (int32_t step = 1; step < static_cast<int32_t>(BITMAP_WORD_BITS) && step < n; step *= 2) {
+            const uint32_t base = (prefix - step) * sizeof(int32_t);
+            AscendC::Gather(neighbor, wordStorage, offsets, base, n);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Compare(mask, words, neighbor, AscendC::CMPMODE::EQ, compareCount);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Gather(neighbor, valueStorage, offsets, base, n);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Add(neighbor, neighbor, values, n);
+            AscendC::PipeBarrier<PIPE_V>();
+            auto valuesBits = values.ReinterpretCast<float>();
+            AscendC::Select(valuesBits, mask, neighbor.ReinterpretCast<float>(), valuesBits,
+                AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+            AscendC::PipeBarrier<PIPE_V>();
         }
 
+        // A group's last lane contains its complete bitmap. The suffix sentinel
+        // also marks the last valid lane when n ends on a repeat boundary.
+        AscendC::Gather(neighbor, wordStorage, offsets, (prefix + 1) * sizeof(int32_t), n);
+        AscendC::PipeBarrier<PIPE_V>();
+        MarkBitmapBoundaries(mask, words, neighbor, compareCount);
+        uint64_t groupCount = 0;
+        GatherByBitMask(neighbor, mask, words, groupCount, n);
+        GatherByBitMask(sortedIds, mask, values, groupCount, n);
+        SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+        auto packedValues = sortedIds.ReinterpretCast<uint32_t>();
+        for (uint32_t i = 0; i < groupCount; ++i) {
+            bitmap.SetValue(neighbor.GetValue(i), packedValues.GetValue(i));
+        }
+        SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
+    }
+
+    __aicore__ inline void BuildChunkBitmap(LocalTensor<uint32_t>& chunkHashLocal,
+        LocalTensor<int32_t>& selTopKIdLocal, TempBufferCursor cursor, int32_t wordCount, int32_t count)
+    {
+        AscendC::Duplicate(chunkHashLocal, 0U, wordCount);
+        AscendC::PipeBarrier<PIPE_V>();
+        // Slots are already in range. One bit per status word keeps bucket words unselected.
+        AscendC::Muls(selTopKIdLocal, selTopKIdLocal, static_cast<int32_t>(HASH_ENTRY_FIELDS), count);
+        PipeBarrier<PIPE_V>();
+        const int32_t sortCount = CeilAlign(count, SORT_ELEMENTS_PER_REPEAT);
+        const int32_t repeats = sortCount / SORT_ELEMENTS_PER_REPEAT;
+        LocalTensor<int32_t> sortIds = selTopKIdLocal;
+        if (sortCount != count) {
+            // Pad a separate tensor so the 32-lane sort stays inside its allocation.
+            sortIds = cursor.Alloc<int32_t>(sortCount);
+            AscendC::Duplicate(sortIds, INVALID_SLOT, sortCount);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Adds(sortIds, selTopKIdLocal, 0, count);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        auto sortCursor = cursor.Fork();
+        LocalTensor<float> keys = sortCursor.Alloc<float>(sortCount);
+        LocalTensor<float> sortedPairs = sortCursor.Alloc<float>(2 * sortCount);
+        LocalTensor<float> sortScratch = sortCursor.Alloc<float>(2 * sortCount);
+        auto idPayload = sortIds.template ReinterpretCast<uint32_t>();
+        AscendC::Cast(keys, sortIds, RoundMode::CAST_ROUND, sortCount);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Sort<float, true>(sortedPairs, keys, idPayload, sortScratch, repeats);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Extract(keys, idPayload, sortedPairs, repeats);
+        AscendC::PipeBarrier<PIPE_V>();
+        AggregateBitmapWords(chunkHashLocal, sortIds, cursor, count);
+    }
+
+    // Reuse the dequeued row for hit slots. The ordered, tagged row stays in GM.
+    __aicore__ inline int32_t GatherHitSlots(LocalTensor<int32_t> ids, LocalTensor<int32_t> status,
+        TempBufferCursor cursor)
+    {
+        int32_t count = tiling_->topk;
+        auto hits = cursor.Alloc<uint8_t>(count);
+        auto buckets = cursor.Alloc<int32_t>(count);
+        auto keys = ids;
+        if (useResident_) {
+            keys = cursor.Alloc<int32_t>(count);
+            AscendC::ShiftRight(buckets, ids, 31, count);
+            AscendC::Duplicate(keys, INVALID_SLOT, count);
+            PipeBarrier<PIPE_V>();
+            CompareEq(hits, buckets, 0, count);
+            uint64_t active = 0;
+            GatherByBitMask(keys, hits, ids, active, count);
+            if (!active) {
+                return 0;
+            }
+            count = CeilAlign(static_cast<int32_t>(active), INT32_VECTOR_LANES);
+        }
+        ProbeHashTable(buckets, hits, keys, status, cursor.Fork(), count, {true, false});
+        GatherRecordIndexFromHash(buckets, buckets, status, cursor.Fork(), count);
+        uint64_t found = 0;
+        GatherByBitMask(ids, hits, buckets, found, count);
+        if (found) {
+            ExtractTopkIndex(ids, ids, cursor.Fork(), found);
+        }
+        return static_cast<int32_t>(found);
+    }
+
+    __aicore__ inline void RefreshMatchStatus(LocalTensor<int32_t>& hashMapping,
+        TempBufferCursor cursor, int32_t globalTOffset, int32_t numSeqs)
+    {
+        if (numSeqs == 0) {
+            return;
+        }
+        const int32_t words = tiling_->statesize * HASH_ENTRY_FIELDS;
+        const int32_t wordCount = (words + BITMAP_WORD_BITS - 1) / BITMAP_WORD_BITS;
+        auto keep = cursor.Alloc<uint32_t>(wordCount);
+        AscendC::Duplicate(keep, 0U, wordCount);
+        PipeBarrier<PIPE_V>();
+        for (int32_t seqId = 0; seqId < numSeqs; ++seqId) {
+            TempBufferCursor chunkCursor = cursor.Fork();
+            const int32_t globalIndex = (globalTOffset + seqId) * tiling_->headnum;
+            CopyInTopKIndices(globalIndex);
+            LocalTensor<int32_t> selTopKIdLocal = selTopKIdxQue_.DeQue<int32_t>();
+
+            const int32_t found = GatherHitSlots(selTopKIdLocal, hashMapping, chunkCursor);
+            if (found) {
+                auto bits = chunkCursor.Alloc<uint32_t>(wordCount);
+                BuildChunkBitmap(bits, selTopKIdLocal, chunkCursor, wordCount, found);
+                auto dst = keep.ReinterpretCast<uint16_t>();
+                AscendC::Or(dst, dst, bits.ReinterpretCast<uint16_t>(), wordCount * 2);
+                PipeBarrier<PIPE_V>();
+            }
+            selTopKIdxQue_.FreeTensor(selTopKIdLocal);
+        }
+        RefreshRecord(keep, hashMapping, cursor, words);
     }
 
     __aicore__ inline void ProbeHashTable(LocalTensor<int32_t>& hashId, LocalTensor<uint8_t> mask, LocalTensor<int32_t>& selTopKIdLocal, LocalTensor<int32_t>& hashMapping, TempBufferCursor cursor, int32_t nums, HashMaskType maskType){
@@ -747,16 +910,24 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline void RefreshRecord(LocalTensor<int32_t>& emptyIdx, LocalTensor<int32_t>& statusLocal, TempBufferCursor cursor, int32_t refreshValue, uint64_t totalNum){
-        LocalTensor<int32_t> value = cursor.Alloc<int32_t>(CeilAlign(static_cast<int32_t>(totalNum), SORT_ELEMENTS_PER_REPEAT));
-        LocalTensor<int32_t> key = cursor.Alloc<int32_t>(CeilAlign(static_cast<int32_t>(totalNum), SORT_ELEMENTS_PER_REPEAT));
-        GatherPackedTokenFromHash(value, emptyIdx, statusLocal, cursor.Fork(), totalNum);
-        StripRecord(value, value, totalNum);
-        AscendC::Adds(value, value, refreshValue << RECORD_SHIFT_BITS, totalNum); // 刷新record
-        // Cache word offset: slot * 2
-        AscendC::Muls(key, emptyIdx, static_cast<int32_t>(HASH_ENTRY_FIELDS), totalNum);
-        AscendC::PipeBarrier<PIPE_V>();
-        Scatter(value, key, statusLocal, totalNum);
+    // Renew each selected slot once, before an earlier query can evict a later query's hit.
+    __aicore__ inline void RefreshRecord(LocalTensor<uint32_t> keep, LocalTensor<int32_t> status,
+        TempBufferCursor cursor, int32_t words)
+    {
+        // Keep the temporary vector within 8 KiB and each mask offset aligned.
+        constexpr int32_t chunk = 2048;
+        auto fresh = cursor.Alloc<int32_t>(Std::min(chunk, words));
+        auto mask = keep.ReinterpretCast<uint8_t>();
+        for (int32_t off = 0; off < words; off += chunk) {
+            const int32_t n = Std::min(chunk, words - off);
+            auto dst = status[off];
+            StripRecord(fresh, dst, n);
+            AscendC::Adds(fresh, fresh, static_cast<int32_t>(MAX_RECORD_LIFETIME) << RECORD_SHIFT_BITS, n);
+            PipeBarrier<PIPE_V>();
+            AscendC::Select(dst.ReinterpretCast<float>(), mask[off / MASK_BITS_PER_BYTE],
+                fresh.ReinterpretCast<float>(), dst.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+            PipeBarrier<PIPE_V>();
+        }
     }
 
     __aicore__ inline void UpdateHashStatus(LocalTensor<int32_t>& topkId, LocalTensor<int32_t>& emptyIdx, LocalTensor<int32_t>& statusLocal, TempBufferCursor cursor, uint64_t uniqueNum, uint64_t totalNum){
@@ -1016,18 +1187,30 @@ private:
         return false;
     }
 
-    __aicore__ inline bool LookupResident(LocalTensor<int32_t> ids, int32_t row, TempBufferCursor cursor, bool prefix = false)
+    // Resolve all queries with one Resident table DMA. GM keeps their order across bitmap sorting.
+    __aicore__ inline int32_t LookupResident(int32_t batch, int32_t begin, int32_t n,
+        int32_t first, TempBufferCursor cursor)
     {
-        const int64_t cols = Std::min(tiling_->residentCols,
-            (tokenOffset_ + row + tiling_->fullKvBlockSize) >> tiling_->fullKvBlockSizeLog2);
+        const int32_t cols = Std::min(tiling_->residentCols,
+            (first + n + tiling_->fullKvBlockSize - 1) >> tiling_->fullKvBlockSizeLog2);
         auto pages = cursor.Alloc<int32_t>(cols + 1);
-        SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
         DataCopyExtParams copy{1, static_cast<uint32_t>(cols * sizeof(int32_t)), 0, 0, 0};
-        DataCopyPad(pages, residentGm_[residentOffset_], copy, DataCopyPadExtParams<int32_t>{});
+        SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+        DataCopyPad(pages, residentGm_[batch * tiling_->residentStride], copy, DataCopyPadExtParams<int32_t>{});
         SetWaitFlag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
-        pages.SetValue(cols, 0);  // Missing columns map to a nonresident sentinel.
+        pages.SetValue(cols, 0);
         SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
-        return MapRows<true>(ids, pages, cols + 1, cursor, tokenOffset_ + row, prefix);
+        int32_t resolved = 0;
+        for (int32_t q = 0; q < n; ++q) {
+            CopyInTopKIndices(begin + q);
+            auto ids = selTopKIdxQue_.DeQue<int32_t>();
+            resolved += MapRows<true>(ids, pages, cols + 1, cursor, first + q, resolved == q);
+            SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+            CopyOutTopKIndices(begin + q, ids);
+            SetWaitFlag<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+            selTopKIdxQue_.FreeTensor(ids);
+        }
+        return resolved;
     }
 
     __aicore__ inline void ClearPadding(TempBufferCursor cursor, int64_t begin, int64_t end)
@@ -1087,8 +1270,8 @@ private:
                     ClearPadding(cursor, tOffset, cumQSeqLen);
                     continue;
                 }
-                residentOffset_ = globalBatchId * tiling_->residentStride;
-                tokenOffset_ = curFullKvSeqModify - tOffset;
+                tOffset += LookupResident(globalBatchId, tOffset, curFullQSeqLen, curFullKvSeqModify, cursor);
+                curFullQSeqLen = cumQSeqLen - tOffset;
             } else {
                 InitStageOneCopyMapping(cursor, tOffset,
                     globalBatchId == tiling_->batchsize - 1 ? tiling_->t - tOffset : curFullQSeqLen);
@@ -1106,11 +1289,6 @@ private:
 
             DecrementRecordCounters(statusLocal, cursor.Fork(), 1, tiling_->statesize);
 
-            // Reuse tagged rows in UB only when they fit alongside Match's peak scratch.
-            if (tiling_->bufferedRows) {
-                prepared_ = cursor.Alloc<int32_t>(Std::min(curFullQSeqLen, tiling_->bufferedRows) * tiling_->topk);
-            }
-            resolvedRows_ = 0;
             RefreshMatchStatus(statusLocal, cursor.Fork(), tOffset, curFullQSeqLen);
 
             // block table 按 batch 索引，对本 batch 所有 seq/head 相同，循环外加载一次即可
@@ -1118,21 +1296,13 @@ private:
             LoadBlockTables(cursor, globalBatchId, localFullBlkTable, localSelBlkTable);
 
             uint64_t reusedNum = 0;
-            for (int64_t seqIdx = resolvedRows_; seqIdx < curFullQSeqLen; seqIdx++) {
+            for (int64_t seqIdx = 0; seqIdx < curFullQSeqLen; seqIdx++) {
                 for (int64_t headIdx = 0; headIdx < tiling_->headnum; headIdx++) {
                     TempBufferCursor seqCursor = cursor.Fork();
 
                     int32_t globalIndex = (tOffset + seqIdx) * tiling_->headnum + headIdx;
-                    LocalTensor<int32_t> selTopKIdLocal;
-                    if (seqIdx < tiling_->bufferedRows) {
-                        selTopKIdLocal = prepared_[seqIdx * tiling_->topk];
-                    } else {
-                        CopyInTopKIndices(globalIndex);
-                        selTopKIdLocal = selTopKIdxQue_.DeQue<int32_t>();
-                        if (useResident_) {
-                            LookupResident(selTopKIdLocal, globalIndex, seqCursor);
-                        }
-                    }
+                    CopyInTopKIndices(globalIndex);
+                    LocalTensor<int32_t> selTopKIdLocal = selTopKIdxQue_.DeQue<int32_t>();
 
                     uint64_t mismatchNum = 0;
                     LocalTensor<uint8_t> mismatchMask = seqCursor.Alloc<uint8_t>(tiling_->topk);
@@ -1160,9 +1330,7 @@ private:
                     }
                     CopyOutTopKIndices(globalIndex, selTopKIdLocal);
                     SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
-                    if (seqIdx >= tiling_->bufferedRows) {
-                        selTopKIdxQue_.FreeTensor(selTopKIdLocal);
-                    }
+                    selTopKIdxQue_.FreeTensor(selTopKIdLocal);
                 }
             }
             selKvActSeqLocal.SetValue(loopIdx, reusedNum);
@@ -1257,9 +1425,6 @@ private:
                                 - RECORD_BIT_WIDTH;                                    // = 24
 
     const bool useResident_ = tiling_->residentCols != 0;
-    int64_t residentOffset_ = 0, tokenOffset_ = 0;
-    int32_t resolvedRows_ = 0;
-    LocalTensor<int32_t> prepared_;
     GlobalTensor<int32_t> residentGm_;
     GlobalTensor<int32_t> selKvBlockTableGm_;
     GlobalTensor<int32_t> selKvBlockStatusGm_;

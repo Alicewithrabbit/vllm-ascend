@@ -186,8 +186,10 @@ private:
             blockOffset * tiling_->fullKvCacheStride1;
         const int64_t fullKRopeAddr = blockIdx * tiling_->fullKRopeStride0 +
             blockOffset * tiling_->fullKRopeStride1;
-        const int64_t selKvCacheAddr = static_cast<int64_t>(dst) * tiling_->kvCacheDim;
-        const int64_t selKRopeAddr = static_cast<int64_t>(dst) * tiling_->kRopeDim;
+        const int64_t dstPage = static_cast<int64_t>(dst) >> tiling_->fullKvBlockSizeLog2;
+        const int64_t dstOffset = static_cast<int64_t>(dst) & (tiling_->fullKvBlockSize - 1);
+        const int64_t selKvCacheAddr = dstPage * tiling_->selKvPageStride + dstOffset * tiling_->kvCacheDim;
+        const int64_t selKRopeAddr = dstPage * tiling_->selRopePageStride + dstOffset * tiling_->kRopeDim;
 
         LocalTensor<T> inTensor = kvCacheQue_.AllocTensor<T>();
         DataCopyPadExtParams<T> padParams{false, 0, 0, 0};

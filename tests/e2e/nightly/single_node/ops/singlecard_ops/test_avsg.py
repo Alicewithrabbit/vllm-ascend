@@ -316,3 +316,120 @@ def test_avsg_multistep(dtype, block_size, max_seq_len, mode, offload):
             actual = gather_paged_kv(selected.cpu().float().numpy(), physical_table, slots, q_lengths, valid)
             expected = gather_paged_kv(full, full_table, original, q_lengths, valid)
             np.testing.assert_array_equal(actual, expected, err_msg=f"{name} mismatch at step {step}")
+
+
+@pytest.mark.parametrize("resident", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_avsg_full_hot_reuse(resident, reverse):
+    # After filling the pool, leave two slots eligible for eviction. The query
+    # that hits the first one must keep it until Copy has served both queries.
+    hot = torch.zeros((1, 1), dtype=torch.int32, device="npu")
+    table = torch.arange(3, dtype=torch.int32, device="npu").view(1, 3)
+    status = hot.new_full((1, 256), -1)
+    full = torch.randint(
+        -128, 128, (3, 128, 656), dtype=torch.int8, generator=torch.Generator().manual_seed(SEED)
+    ).npu()
+    cache = torch.zeros_like(full[:2])
+    cache[1].copy_(full[2])
+    kwargs = {"resident_table": hot.new_tensor([[0, 0, 1]])} if resident else {}
+
+    def step(indices, length):
+        ends = hot.new_tensor([indices.size(0)])
+        reuse, mapping, counts = torch.ops._C_ascend.npu_avsg_match(
+            hot,
+            status,
+            indices,
+            table,
+            hot.new_tensor([length]),
+            ends,
+            selection_topk_block_size=1,
+            **kwargs,
+        )
+        torch.ops._C_ascend.npu_avsg_copy(cache[:, :, :0], cache, full[:, :, :0], full, ends, mapping, counts)
+        return reuse, counts
+
+    warm = torch.arange(128, dtype=torch.int32, device="npu").view(1, 1, 128)
+    step(warm.clone(), 128)
+    warm[0, 0, :2] = -1
+    for length in range(129, 137):
+        step(warm.clone(), length)
+
+    tokens = [128, 0] if reverse else [0, 128]
+    indices = hot.new_full((2, 1, 64), -1)
+    indices[:, 0, 0] = hot.new_tensor(tokens)
+    if resident:
+        # Token 257 aliases the eviction candidate modulo 128 but lives on a Resident page.
+        indices[:, 0, 1] = 257
+    reuse, counts = step(indices, 259)
+    assert reuse.item() == 1 and counts.sum().item() == 1
+    rows = indices[:, 0, 0].cpu().long()
+    assert rows.tolist() == ([1, 0] if reverse else [0, 1])
+    assert torch.equal(cache.cpu().flatten(0, 1)[rows], full.cpu().flatten(0, 1)[tokens])
+    if resident:
+        assert indices[:, 0, 1].tolist() == [129, 129]
+
+
+@pytest.mark.parametrize(
+    "dtype,kv_width,rope_width,src_kv,src_rope,dst_kv,dst_rope",
+    [
+        (torch.bfloat16, KV_DIM, ROPE_DIM, 128, 128, 256, 536),
+        (torch.bfloat16, KV_DIM, ROPE_DIM, 384, 512, 256, 536),
+        (torch.int8, 656, 0, 128, 128, 256, 256),
+    ],
+)
+def test_avsg_copy_strided_destinations(dtype, kv_width, rope_width, src_kv, src_rope, dst_kv, dst_rope):
+    src = torch.tensor([0, 128, 511, 258, 129])
+    dst = torch.tensor([511, 127, 128, 384, 256])
+    generator = torch.Generator().manual_seed(SEED)
+
+    def make_cache(width, src_pitch, dst_pitch):
+        # Use distinct offsets and retain the neighboring layer's data in the gaps.
+        full = torch.randint(-100, 100, (3 + 4 * src_pitch, width), dtype=dtype, generator=generator)
+        expected = torch.randint(-100, 100, (5 + 4 * dst_pitch + 7, width), dtype=dtype, generator=generator)
+        shape = (4, BLOCK_SIZE, width)
+        source = full.npu().as_strided(shape, (src_pitch * width, width, 1), 3 * width)
+        slab = expected.npu()
+        view = slab.as_strided(shape, (dst_pitch * width, width, 1), 5 * width)
+        expected[5 + (dst // BLOCK_SIZE) * dst_pitch + dst % BLOCK_SIZE] = full[
+            3 + (src // BLOCK_SIZE) * src_pitch + src % BLOCK_SIZE
+        ]
+        return view, source, slab, expected
+
+    cache, full_cache, kv_slab, expected_kv = make_cache(kv_width, src_kv, dst_kv)
+    if rope_width:
+        rope, full_rope, rope_slab, expected_rope = make_cache(rope_width, src_rope, dst_rope)
+    else:
+        rope, full_rope = cache[:, :, :0], full_cache[:, :, :0]
+    pairs = torch.stack((src, dst), dim=1).int().view(1, 1, -1, 2).npu()
+    ends = torch.ones(1, device="npu", dtype=torch.int32)
+    counts = torch.full((1, 1), src.numel(), device="npu", dtype=torch.int32)
+    torch.ops._C_ascend.npu_avsg_copy(rope, cache, full_rope, full_cache, ends, pairs, counts)
+    if rope_width:
+        assert torch.equal(rope_slab.cpu(), expected_rope)
+    assert torch.equal(kv_slab.cpu(), expected_kv)
+
+
+@pytest.mark.parametrize("component", ["kv", "rope"])
+@pytest.mark.parametrize("layout", ["broadcast", "overlapping_pages", "unpacked_rows", "unpacked_channels"])
+def test_avsg_copy_rejects_invalid_destination(component, layout):
+    def destination(name, width):
+        shape = (2, BLOCK_SIZE, width)
+        if name != component:
+            return torch.empty(shape, dtype=torch.bfloat16, device="npu")
+        buf = torch.empty((2, BLOCK_SIZE, width * 2), dtype=torch.bfloat16, device="npu")
+        if layout == "broadcast":
+            return buf.flatten()[:1].expand(shape)
+        if layout == "overlapping_pages":
+            return buf.as_strided(shape, ((BLOCK_SIZE - 1) * width, width, 1))
+        if layout == "unpacked_channels":
+            return buf[:, :, ::2]
+        return buf[:, :, :width]
+
+    rope = destination("rope", ROPE_DIM)
+    cache = destination("kv", KV_DIM)
+    ends = torch.ones(1, device="npu", dtype=torch.int32)
+    mapping = ends.new_zeros((1, 1, 1, 2))
+    counts = ends.new_zeros((1, 1))
+    full_rope, full_cache = rope.new_empty(rope.shape), cache.new_empty(cache.shape)
+    with pytest.raises(RuntimeError, match="Hot pages require packed rows and non-overlapping page strides"):
+        torch.ops._C_ascend.npu_avsg_copy(rope, cache, full_rope, full_cache, ends, mapping, counts)

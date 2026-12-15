@@ -298,8 +298,8 @@ int64_t AvsgMatchTiling::ResidentScratchBytes()
     const int64_t evict = topk_ + align(stateSize_ / 8) + records + std::max(records, 6 * vec);
     const int64_t insert = 9 * vec + 3 * topk_;
     // Page-table allocations align entries, while the count buffer aligns bytes.
-    return ubBlockSize_ + align(t_ * sizeof(int32_t)) + (full + hot) * sizeof(int32_t) +
-           std::max({lookup, evict, insert});
+    const int64_t match = (full + hot) * sizeof(int32_t) + std::max(evict, insert);
+    return ubBlockSize_ + align(t_ * sizeof(int32_t)) + std::max(lookup, match);
 }
 
 ge::graphStatus AvsgMatchTiling::GetShapeAttrsInfo()
@@ -347,8 +347,6 @@ ge::graphStatus AvsgMatchTiling::DoOpTiling()
     const int64_t scratch = tilingData_.get_residentCols() ? ResidentScratchBytes() : 0;
     OPS_ERR_IF(topkUb + statusUb + seqUb + scratch >= ubSize_,
         OPS_LOG_E(context_->GetNodeName(), "StageOne UB is insufficient."), return ge::GRAPH_FAILED);
-    const int64_t spare = ubSize_ - topkUb - statusUb - seqUb - scratch;
-    tilingData_.set_bufferedRows(scratch ? spare / topkUb : 0);
     context_->SetBlockDim(bsCoreNum);
     tilingKey_ = 0;
     return ge::GRAPH_SUCCESS;
