@@ -156,21 +156,32 @@ def test_avsg_resident_hot_page_zero(mode):
             assert mapping[0, 0, :3].tolist() == [[128, 0], [135, 7], [255, 127]]
 
 
-@pytest.mark.parametrize("invalid", ["resident", "status", "padded_hot", "padded_source", "padded_resident"])
-def test_avsg_resident_rejects_invalid_tables(invalid):
+@pytest.mark.parametrize("mode", ["eager", "functional", "functionalize"])
+@pytest.mark.parametrize(
+    "invalid",
+    ["resident", "status", "padded_hot", "padded_source", "padded_resident", "padded_status", "padded_indices"],
+)
+def test_avsg_resident_rejects_invalid_tables(invalid, mode):
     table = torch.ones((2, 1), dtype=torch.int32, device="npu")
     tables = {"hot": table, "source": table, "resident": table, "status": table.new_full((2, 256), -1)}
+    tables["indices"] = table.new_full((2, 1, 64), -1)
     if invalid.startswith("padded_"):
-        tables[invalid.removeprefix("padded_")] = table.new_ones((2, 2))[:, :1]
-        error = "contiguous page tables"
+        key = invalid.removeprefix("padded_")
+        value = tables[key]
+        tables[key] = torch.cat((value, value), dim=-1)[..., : value.size(-1)]
+        error = "dense indices" if key in ("status", "indices") else "contiguous page tables"
     else:
         tables[invalid] = tables[invalid][:1]
         error = "resident_table" if invalid == "resident" else "selection_kv_block_status"
+    ops = torch.ops._C_ascend
+    match = ops.npu_avsg_match_functional if mode == "functional" else ops.npu_avsg_match
+    if mode == "functionalize":
+        match = torch.func.functionalize(match)
     with pytest.raises(RuntimeError, match=error):
-        torch.ops._C_ascend.npu_avsg_match(
+        match(
             tables["hot"],
             tables["status"],
-            table.new_full((2, 1, 64), -1),
+            tables["indices"],
             tables["source"],
             table.new_tensor([128, 128]),
             table.new_tensor([1, 2]),

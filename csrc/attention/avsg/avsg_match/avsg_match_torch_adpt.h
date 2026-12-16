@@ -31,6 +31,12 @@ inline FunctionalMatchOutputs match_functional(const at::Tensor& table, const at
     const at::Tensor& q_seq, int64_t selection_topk_block_size, int64_t kv_block_size,
     const std::optional<at::Tensor>& resident_table)
 {
+    // Cloning a padded view can hide its original strides from ACLNN.
+    if (resident_table) {
+        TORCH_CHECK(table.is_contiguous(), "Resident Match requires contiguous page tables.");
+        TORCH_CHECK(status.is_contiguous() && indices.is_contiguous(),
+            "Resident Match requires dense indices, state and lengths.");
+    }
     auto next_table = table.clone();
     auto next_status = status.clone();
     auto next_indices = indices.clone();
