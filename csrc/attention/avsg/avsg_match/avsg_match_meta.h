@@ -32,8 +32,7 @@ inline MatchOutputs allocate_match_outputs(const at::Tensor& indices, const at::
 }
 
 inline MatchOutputs match_meta(const at::Tensor&, const at::Tensor&, const at::Tensor& indices,
-    const at::Tensor&, const at::Tensor& kv_seq, const at::Tensor&, int64_t, int64_t,
-    const std::optional<at::Tensor>&)
+    const at::Tensor&, const at::Tensor& kv_seq, const at::Tensor&, int64_t, int64_t, const std::optional<at::Tensor>&)
 {
     return allocate_match_outputs(indices, kv_seq);
 }

@@ -5,6 +5,8 @@ from pathlib import Path
 import pytest
 import torch
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import enable_custom_op
 
@@ -16,6 +18,13 @@ SLOW_COUNT_LIMIT = 5
 
 _per_file_slow_cases = {}
 _current_file = None
+
+
+@pytest.fixture(scope="module")
+def avsg_extension():
+    if not torch.npu.is_available() or get_ascend_device_type() == AscendDeviceType._310P:
+        pytest.skip("AVSG requires A2, A3 or A5")
+    assert enable_custom_op(), "AVSG requires the compiled Ascend extension"
 
 
 @pytest.fixture(autouse=True)

@@ -241,7 +241,7 @@ ge::graphStatus AvsgMatchTiling::GetInputDtypeInfo()
 {
     const int32_t lastInput = tilingData_.get_residentCols() ? RESIDENT_TABLE_IDX : FULL_Q_ACTSEQ_IDX;
     for (int32_t inputIdx = 0; inputIdx <= lastInput; ++inputIdx) {
-        const auto* inputDesc = context_->GetInputDesc(inputIdx);
+        auto inputDesc = context_->GetInputDesc(inputIdx);
         OPS_ERR_IF(inputDesc == nullptr || inputDesc->GetDataType() != ge::DT_INT32,
             OPS_LOG_E(context_->GetNodeName(), "kv cache idx dtype should be int32."), return ge::GRAPH_FAILED);
     }
@@ -284,11 +284,16 @@ ge::graphStatus AvsgMatchTiling::GetShapeAttrsInfo()
 {
     OPS_ERR_IF(context_ == nullptr, OPS_LOG_E("AvsgMatch", "context can not be nullptr."),
         return ge::GRAPH_FAILED);
-    if (GetInputAttrs() != ge::GRAPH_SUCCESS || GetSeqLenIn() != ge::GRAPH_SUCCESS) {
+    if (GetInputAttrs() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
-    if (GetResidentInfo() != ge::GRAPH_SUCCESS || GetSelBlockTable() != ge::GRAPH_SUCCESS ||
-        GetTopkIndices() != ge::GRAPH_SUCCESS || CheckSelInfo() != ge::GRAPH_SUCCESS) {
+    if (GetSeqLenIn() != ge::GRAPH_SUCCESS || GetResidentInfo() != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
+    if (GetSelBlockTable() != ge::GRAPH_SUCCESS || GetTopkIndices() != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
+    if (CheckSelInfo() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     if (GetFullKvBlkTable() != ge::GRAPH_SUCCESS) {

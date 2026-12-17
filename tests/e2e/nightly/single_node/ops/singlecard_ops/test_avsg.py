@@ -9,27 +9,14 @@ import numpy as np
 import pytest
 import torch
 
+from .avsg_utils import BLOCK_SIZE, KV_DIM, ROPE_DIM, SEED, make_caches, make_selection, match_copy
+
 torch_npu = pytest.importorskip("torch_npu")
-
-from vllm_ascend.device.device_config import get_ascend_device_type  # noqa: E402
-from vllm_ascend.device.hardware import AscendDeviceType  # noqa: E402
-from vllm_ascend.utils import enable_custom_op  # noqa: E402
-
-
-@pytest.fixture(scope="module", autouse=True)
-def avsg_extension():
-    if not torch.npu.is_available() or get_ascend_device_type() == AscendDeviceType._310P:
-        pytest.skip("AVSG requires A2, A3 or A5")
-    assert enable_custom_op(), "AVSG requires the compiled Ascend extension"
-
+pytestmark = pytest.mark.usefixtures("avsg_extension")
 
 STEPS = 128
-BLOCK_SIZE = 128
 TOPK = 512
 STATE_SIZE = 4096
-KV_DIM = 512
-ROPE_DIM = 64
-SEED = 42
 
 
 def random_step_indices(rng, initial_kv_lengths, q_lengths, steps=STEPS):
@@ -69,21 +56,6 @@ def to_npu(array, dtype=None, swapped=False):
     offloaded = torch_npu.empty_with_swapped_memory(tensor.shape, dtype=tensor.dtype, device=tensor.device)
     offloaded.copy_(tensor)
     return offloaded
-
-
-def _match_copy(rope, cache, table, status, indices, full_rope, full_cache, full_table, kv_seq, q_seq):
-    seq, mapping, count = torch.ops._C_ascend.npu_avsg_match(
-        table,
-        status,
-        indices,
-        full_table,
-        kv_seq,
-        q_seq,
-        selection_topk_block_size=1,
-        kv_block_size=full_cache.shape[1],
-    )
-    torch.ops._C_ascend.npu_avsg_copy(rope, cache, full_rope, full_cache, q_seq, mapping, count)
-    return seq, count
 
 
 @pytest.mark.parametrize("shape", [(3, 1, 31), (2, 2, 1, 32)])
@@ -258,8 +230,17 @@ def test_avsg_resident_mtp_replay(resident_cols):
         (torch.bfloat16, 128, 8192, "functional", True),
     ],
 )
-@torch.no_grad()
 def test_avsg_multistep(dtype, block_size, max_seq_len, mode, offload):
+    _check_multistep(dtype, block_size, max_seq_len, mode, offload)
+
+
+@pytest.mark.parametrize("pad_t", [False, True])
+def test_avsg_tnd_multistep(pad_t):
+    _check_multistep(torch.bfloat16, BLOCK_SIZE, 8192, "eager", False, pad_t=pad_t)
+
+
+@torch.no_grad()
+def _check_multistep(dtype, block_size, max_seq_len, mode, offload, pad_t=False):
     if offload and not hasattr(torch_npu, "empty_with_swapped_memory"):
         pytest.skip("torch_npu does not provide swapped memory")
     rng = np.random.default_rng(SEED)
@@ -284,11 +265,13 @@ def test_avsg_multistep(dtype, block_size, max_seq_len, mode, offload):
     full_rope_npu = to_npu(full_rope, dtype, swapped=offload)
     cache = torch.zeros((selected_blocks, block_size, KV_DIM), dtype=dtype, device="npu")
     rope = torch.zeros((selected_blocks, block_size, ROPE_DIM), dtype=dtype, device="npu")
-    run = torch.func.functionalize(_match_copy) if mode == "functionalize" else _match_copy
+    run = torch.func.functionalize(match_copy) if mode == "functionalize" else match_copy
     ops = torch.ops._C_ascend
 
     for step, (original, lengths) in enumerate(zip(all_indices, kv_lengths)):
-        indices = to_npu(original)
+        # Only the first cumulative_q[-1] rows are active, even with a padded T dimension.
+        padded = np.pad(original, ((0, step % 11), (0, 0), (0, 0)), constant_values=-1) if pad_t else original
+        indices = to_npu(padded)
         kv_seq = to_npu(lengths)
         if mode == "functional":
             if step == 0:
@@ -314,10 +297,10 @@ def test_avsg_multistep(dtype, block_size, max_seq_len, mode, offload):
                 rope, cache, table, status, indices, full_rope_npu, full_kv_npu, full_table_npu, kv_seq, q_seq
             )
 
-        slots = indices.cpu().numpy()
+        slots = indices.cpu().numpy()[: len(original)]
         physical_table = table.cpu().numpy()
         valid = original >= 0
-        misses = count.cpu().numpy().reshape(-1)
+        misses = count.cpu().numpy()[: len(original)].reshape(-1)
         hits = seq.cpu().numpy()
         copies_per_batch = np.add.reduceat(misses, [0, q_lengths[0]])
         valid_per_batch = np.add.reduceat(valid.sum(axis=(1, 2)), [0, q_lengths[0]])
@@ -332,6 +315,50 @@ def test_avsg_multistep(dtype, block_size, max_seq_len, mode, offload):
             actual = gather_paged_kv(selected.cpu().float().numpy(), physical_table, slots, q_lengths, valid)
             expected = gather_paged_kv(full, full_table, original, q_lengths, valid)
             np.testing.assert_array_equal(actual, expected, err_msg=f"{name} mismatch at step {step}")
+
+
+def test_avsg_zero_query_lengths():
+    """Padded rows must not schedule copies when all requests have zero queries."""
+    batch = 8
+    rope, cache, table, status = make_selection(batch, STATE_SIZE, rope_dim=1)
+    full_rope, full_cache = make_caches(batch, rope_dim=1)
+    full_table = torch.arange(batch, dtype=torch.int32, device="npu").view(batch, 1)
+    lengths = torch.zeros(batch, dtype=torch.int32, device="npu")
+    indices = torch.zeros((batch * 2, 1, 2048), dtype=torch.int32, device="npu")
+    hits, _ = match_copy(rope, cache, table, status, indices, full_rope, full_cache, full_table, lengths, lengths)
+    assert hits.cpu().tolist() == [0] * batch
+    assert (status.cpu() == -1).all()
+    assert torch.count_nonzero(cache.cpu()) == torch.count_nonzero(rope.cpu()) == 0
+
+
+@pytest.mark.parametrize("rope_dim", [ROPE_DIM, 1], ids=["separate-rope", "kv-only"])
+def test_avsg_mtp_rejected_token(rope_dim):
+    """A rejected draft token is rewritten at the same position on the next step."""
+    rope, cache, table, status = make_selection(1, STATE_SIZE, rope_dim=rope_dim)
+    full_rope, full_cache = make_caches(2, rope_dim=rope_dim)
+    # The Copy schema requires tensors even for models with no separate RoPE.
+    if rope_dim == 1:
+        full_rope.zero_()
+    full_table = torch.tensor([[1, 0]], dtype=torch.int32, device="npu")
+    q_seq = torch.tensor([2], dtype=torch.int32, device="npu")
+    for step in range(2):
+        if step:
+            # Logical token 128 belongs to physical block 0.
+            full_cache[0, 0].add_(1)
+            if rope_dim > 1:
+                full_rope[0, 0].add_(1)
+        kv_seq = torch.tensor([129 + step], dtype=torch.int32, device="npu")
+        ids = torch.full((2, 1, 2048), -1, dtype=torch.int32)
+        ids[0, 0, :2] = torch.tensor([127, 126 + 2 * step])
+        ids[1, 0, :2] = torch.tensor([127, 128 + step])
+        indices = ids.to("npu")
+        match_copy(rope, cache, table, status, indices, full_rope, full_cache, full_table, kv_seq, q_seq)
+        slots = indices.cpu()[:, 0, :2].long()
+        tokens = ids[:, 0, :2].long()
+        blocks = full_table.cpu()[0, tokens // BLOCK_SIZE]
+        for selected, full in ((cache, full_cache), (rope, full_rope)):
+            expected = full.cpu()[blocks, tokens % BLOCK_SIZE]
+            torch.testing.assert_close(selected.cpu().flatten(0, 1)[slots], expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("k", [1, 4, 16, 32])

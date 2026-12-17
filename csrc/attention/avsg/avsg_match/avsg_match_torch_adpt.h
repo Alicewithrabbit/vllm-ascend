@@ -16,8 +16,7 @@ namespace vllm_ascend::avsg {
 
 inline MatchOutputs match(const at::Tensor& table, const at::Tensor& status, const at::Tensor& indices,
     const at::Tensor& full_table, const at::Tensor& kv_seq, const at::Tensor& q_seq,
-    int64_t selection_topk_block_size, int64_t kv_block_size,
-    const std::optional<at::Tensor>& resident_table)
+    int64_t selection_topk_block_size, int64_t kv_block_size, const std::optional<at::Tensor>& resident_table)
 {
     auto outputs = allocate_match_outputs(indices, kv_seq);
     EXEC_NPU_CMD(aclnnAvsgMatch, table, status, indices, full_table, kv_seq, q_seq,
