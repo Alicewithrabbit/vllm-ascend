@@ -100,3 +100,64 @@ from the repository root on a supported NPU.
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/test_avsg.py
 ```
+
+## Profile Match and Copy
+
+After installing the operators, make sure CANN's `msprof` is on your `PATH`.
+Run the [AVSG benchmark](../../../benchmarks/benchmark_avsg.py) from the repository
+root on a single NPU. The workload uses 8 requests, 4 query
+tokens per request, 2,048 indices per query and 8,192 selection slots per request.
+The full KV length is 16,384 with 128 tokens per block.
+
+```bash
+python benchmarks/benchmark_avsg.py --reuse-rate 0.6
+python benchmarks/benchmark_avsg.py --match-only
+```
+
+The default run keeps the BF16 KV cache on the NPU. Use `--device cpu` for
+host-backed full KV storage. The selection cache stays on the NPU across steps.
+The benchmark generates logical indices before profiling. The default
+`--reuse-rate 0.6` retains 60% of the previous query's IDs across steps,
+rounded down to 1,228 IDs. Other sampled IDs can also hit the persistent cache.
+The measured reuse rate is the sum of Match hits divided by the total number
+of requested IDs during the measured iterations. For fresh queries with 50%
+pairwise overlap within each request, use `--cross-seq-ratio 0.5` in place of
+`--reuse-rate`.
+
+The profiler records 100 iterations after 10 warmup iterations. Adjust these with
+`--loop-times` and `--warmup`. Each run creates a new directory under
+`benchmarks/results/avsg/` or the path supplied to `--profiling-dir`. Its
+`summary.json` records the operator commit, environment, input settings including
+`config.reuse_rate`, and measured `actual_reuse_rate`. For each operator it includes
+the mean, population standard deviation, p50 and p95 of `Task Duration(us)` from
+the `msprof` export `op_summary_*.csv`. Each sample covers one invocation over the
+entire batch.
+
+The script automatically writes `avsg_performance.md` in the new run directory
+and prints its path. The first table shows the workload and number of runs.
+The second lists one row per commit with Match and Copy durations in µs
+(mean ± population standard deviation) and the measured reuse percentage.
+Match-only runs are grouped separately and show `—` for Copy.
+
+### Compare commits
+
+Build and load each revision's operators, then run the same benchmark on an idle
+NPU with a shared `--profiling-dir`. The commit ID defaults to the checkout's
+`HEAD`. For an exported build or an operator built from another checkout,
+pass its Git revision explicitly with `--commit-id`.
+
+```bash
+python benchmarks/benchmark_avsg.py --commit-id "$(git rev-parse HEAD)" \
+    --reuse-rate 0.6 --profiling-dir /tmp/avsg-comparison
+```
+
+The latest report includes all runs with matching settings under the same
+`--profiling-dir`. For example, running each commit three times with the defaults
+gives 300 measured calls per operator per commit. The report pools all calls
+across those runs. For older summaries without a standard deviation, the script
+recovers it from the original `op_summary*.csv` when available.
+
+Each paired run also writes `comparison.csv` and `comparison.svg` in its own
+run directory. The CSV indexes mean Match duration (µs), mean Copy duration (µs)
+and observed reuse (%) by commit ID. The chart uses commit IDs on the horizontal
+axis.
