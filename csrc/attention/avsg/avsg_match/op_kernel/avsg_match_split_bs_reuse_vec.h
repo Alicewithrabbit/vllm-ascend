@@ -701,60 +701,76 @@ private:
         SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
         auto packedValues = sortedIds.ReinterpretCast<uint32_t>();
         for (uint32_t i = 0; i < groupCount; ++i) {
-            bitmap.SetValue(neighbor.GetValue(i), packedValues.GetValue(i));
+            const int32_t word = neighbor.GetValue(i);
+            // Different queries in the same request can hit slots in the same word.
+            bitmap.SetValue(word, bitmap.GetValue(word) | packedValues.GetValue(i));
         }
         SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
     }
 
-    __aicore__ inline void BuildChunkBitmap(LocalTensor<uint32_t>& chunkHashLocal,
-        LocalTensor<int32_t>& selTopKIdLocal, TempBufferCursor cursor, int32_t wordCount)
+    __aicore__ inline void BuildChunkBitmap(LocalTensor<uint32_t>& bitmap,
+        LocalTensor<int32_t>& slotIds, TempBufferCursor cursor, int32_t count)
     {
-        AscendC::Duplicate(chunkHashLocal, 0U, wordCount);
-        AscendC::PipeBarrier<PIPE_V>();
-        const int32_t count = tiling_->topk;
-        if (count == 0) {
-            return;
-        }
-
-        BitwiseModPowerOfTwo(selTopKIdLocal, tiling_->statesize, cursor.Fork(), count);
         const int32_t sortCount = CeilAlign(count, SORT_ELEMENTS_PER_REPEAT);
         const int32_t repeats = sortCount / SORT_ELEMENTS_PER_REPEAT;
-        LocalTensor<int32_t> sortIds = selTopKIdLocal;
-        if (sortCount != count) {
-            // Pad a separate tensor so the 32-lane sort stays inside its allocation.
-            sortIds = cursor.Alloc<int32_t>(sortCount);
-            AscendC::Duplicate(sortIds, INVALID_SLOT, sortCount);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Adds(sortIds, selTopKIdLocal, 0, count);
-            AscendC::PipeBarrier<PIPE_V>();
-        }
         auto sortCursor = cursor.Fork();
         LocalTensor<float> keys = sortCursor.Alloc<float>(sortCount);
         LocalTensor<float> sortedPairs = sortCursor.Alloc<float>(2 * sortCount);
         LocalTensor<float> sortScratch = sortCursor.Alloc<float>(2 * sortCount);
-        auto idPayload = sortIds.template ReinterpretCast<uint32_t>();
-        AscendC::Cast(keys, sortIds, RoundMode::CAST_ROUND, sortCount);
+        // Map each slot to its record word. The adjacent bucket word must never be selected.
+        AscendC::Muls(slotIds, slotIds, static_cast<int32_t>(HASH_ENTRY_FIELDS), count);
+        if (sortCount != count) {
+            // Negative keys sort after all valid slots in descending order.
+            AscendC::Duplicate(keys, -1.0f, sortCount);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        auto idPayload = slotIds.ReinterpretCast<uint32_t>();
+        AscendC::Cast(keys, slotIds, RoundMode::CAST_ROUND, count);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Sort<float, true>(sortedPairs, keys, idPayload, sortScratch, repeats);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Extract(keys, idPayload, sortedPairs, repeats);
         AscendC::PipeBarrier<PIPE_V>();
-        AggregateBitmapWords(chunkHashLocal, sortIds, cursor, count);
+        AggregateBitmapWords(bitmap, slotIds, cursor, count);
     }
 
-    __aicore__ inline void RefreshMatchStatus(LocalTensor<int32_t>& hashMapping, TempBufferCursor cursor, int32_t globalTOffset, int32_t numSeqs){
-        const int32_t wordCount = (tiling_->statesize + BITMAP_WORD_BITS - 1) / BITMAP_WORD_BITS;
-        for(int32_t seqId = 0; seqId < numSeqs; seqId++){
-            TempBufferCursor chunkCursor = cursor.Fork();
-            int32_t globalIndex = (globalTOffset+seqId) * tiling_->headnum;
-            CopyInTopKIndices(globalIndex);
-            LocalTensor<int32_t> selTopKIdLocal = selTopKIdxQue_.DeQue<int32_t>();
+    __aicore__ inline void RefreshMatchStatus(LocalTensor<int32_t>& hashMapping, TempBufferCursor cursor,
+        int32_t globalTOffset, int32_t numSeqs)
+    {
+        const int32_t topk = tiling_->topk;
+        const int32_t lanes = tiling_->statesize * HASH_ENTRY_FIELDS;
+        const int32_t wordCount = (lanes + BITMAP_WORD_BITS - 1) / BITMAP_WORD_BITS;
+        auto bitmap = cursor.Alloc<uint32_t>(wordCount);
+        AscendC::Duplicate(bitmap, 0U, wordCount);
+        AscendC::PipeBarrier<PIPE_V>();
 
-            LocalTensor<uint32_t> chunkHashLocal = chunkCursor.Alloc<uint32_t>(wordCount);
-            BuildChunkBitmap(chunkHashLocal, selTopKIdLocal, chunkCursor, wordCount);
-            selTopKIdxQue_.FreeTensor(selTopKIdLocal);
+        // Protect hits from every query before any misses can evict them.
+        bool hasHits = false;
+        for (int32_t seqId = 0; seqId < numSeqs; ++seqId) {
+            CopyInTopKIndices((globalTOffset + seqId) * tiling_->headnum);
+            auto tokenIds = selTopKIdxQue_.DeQue<int32_t>();
+            auto chunk = cursor.Fork();
+            auto buckets = chunk.Alloc<int32_t>(CeilAlign(topk, SORT_ELEMENTS_PER_REPEAT));
+            auto probe = chunk.Fork();
+            auto matchMask = probe.Alloc<uint8_t>(topk);
+            ProbeHashTable(buckets, matchMask, tokenIds, hashMapping, probe, topk, {true, false});
+
+            // Reuse the input for compacted bucket IDs, then the aligned bucket buffer for slots.
+            uint64_t hitCount = 0;
+            GatherByBitMask(tokenIds, matchMask, buckets, hitCount, topk);
+            if (hitCount != 0) {
+                const int32_t count = static_cast<int32_t>(hitCount);
+                auto slotIds = buckets;
+                GatherRecordIndexFromHash(slotIds, tokenIds, hashMapping, chunk.Fork(), count);
+                ExtractTopkIndex(slotIds, slotIds, chunk.Fork(), count);
+                BuildChunkBitmap(bitmap, slotIds, chunk, count);
+                hasHits = true;
+            }
+            selTopKIdxQue_.FreeTensor(tokenIds);
         }
-
+        if (hasHits) {
+            RefreshRecord(bitmap, hashMapping, cursor, lanes);
+        }
     }
 
     __aicore__ inline void ProbeHashTable(LocalTensor<int32_t>& hashId, LocalTensor<uint8_t> mask, LocalTensor<int32_t>& selTopKIdLocal, LocalTensor<int32_t>& hashMapping, TempBufferCursor cursor, int32_t nums, HashMaskType maskType){
@@ -854,16 +870,26 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline void RefreshRecord(LocalTensor<int32_t>& emptyIdx, LocalTensor<int32_t>& statusLocal, TempBufferCursor cursor, int32_t refreshValue, uint64_t totalNum){
-        LocalTensor<int32_t> value = cursor.Alloc<int32_t>(CeilAlign(static_cast<int32_t>(totalNum), SORT_ELEMENTS_PER_REPEAT));
-        LocalTensor<int32_t> key = cursor.Alloc<int32_t>(CeilAlign(static_cast<int32_t>(totalNum), SORT_ELEMENTS_PER_REPEAT));
-        GatherPackedTokenFromHash(value, emptyIdx, statusLocal, cursor.Fork(), totalNum);
-        StripRecord(value, value, totalNum);
-        AscendC::Adds(value, value, refreshValue << RECORD_SHIFT_BITS, totalNum); // 刷新record
-        // Cache word offset: slot * 2
-        AscendC::Muls(key, emptyIdx, static_cast<int32_t>(HASH_ENTRY_FIELDS), totalNum);
-        AscendC::PipeBarrier<PIPE_V>();
-        Scatter(value, key, statusLocal, totalNum);
+    __aicore__ inline void RefreshRecord(LocalTensor<uint32_t>& bitmap, LocalTensor<int32_t>& statusLocal,
+        TempBufferCursor cursor, int32_t lanes)
+    {
+        // chunkSize_ counts slots. Each slot uses two mask bits, and Select needs a 32-byte aligned mask.
+        constexpr int32_t slotsPerMaskBlock = UB_BLOCK_ALIGN_BYTES * 8 / HASH_ENTRY_FIELDS;
+        const int32_t chunkLanes = CeilAlign(chunkSize_, slotsPerMaskBlock) * HASH_ENTRY_FIELDS;
+        auto refreshed = cursor.Alloc<int32_t>(chunkLanes);
+        const int32_t lifetime = static_cast<int32_t>(MAX_RECORD_LIFETIME) << RECORD_SHIFT_BITS;
+        for (int32_t offset = 0; offset < lanes; offset += chunkLanes) {
+            const int32_t count = lanes - offset < chunkLanes ? lanes - offset : chunkLanes;
+            auto words = statusLocal[offset];
+            auto mask = bitmap[offset >> BITMAP_WORD_SHIFT].ReinterpretCast<uint8_t>();
+            StripRecord(refreshed, words, count);
+            AscendC::Adds(refreshed, refreshed, lifetime, count);
+            AscendC::PipeBarrier<PIPE_V>();
+            auto original = words.ReinterpretCast<float>();
+            AscendC::Select(original, mask, refreshed.ReinterpretCast<float>(), original,
+                AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, count);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
     }
 
     __aicore__ inline void UpdateHashStatus(LocalTensor<int32_t>& topkId, LocalTensor<int32_t>& emptyIdx, LocalTensor<int32_t>& statusLocal, TempBufferCursor cursor, uint64_t uniqueNum, uint64_t totalNum){
