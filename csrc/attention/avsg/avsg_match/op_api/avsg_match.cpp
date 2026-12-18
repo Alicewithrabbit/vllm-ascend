@@ -77,11 +77,12 @@ AvsgMatchOutputs AvsgMatch(
     const aclTensor* wrappedFulKvBlkT = WrapViewTensor(fullKvBlockTable, executor);
     const aclTensor* wrappedFulKvActSeq = WrapViewTensor(fullKvActualSeq, executor);
     const aclTensor* wrappedFulQActSeq = WrapViewTensor(fullQActualSeq, executor);
-    const aclTensor* residentView = WrapViewTensor(residentTable, executor);
+    const aclTensor* wrappedResidentTable = WrapViewTensor(residentTable, executor);
 
     OP_CHECK(wrappedSelKvBlkT != nullptr && wrappedSelKvBlkSt != nullptr &&
              wrappedSelTopKIn != nullptr && wrappedFulKvBlkT != nullptr &&
-             wrappedFulKvActSeq != nullptr && wrappedFulQActSeq != nullptr && (!residentTable || residentView),
+             wrappedFulKvActSeq != nullptr && wrappedFulQActSeq != nullptr &&
+             (residentTable == nullptr || wrappedResidentTable != nullptr),
         OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "WrapViewTensor failed."),
         return nullResult);
 
@@ -104,7 +105,7 @@ AvsgMatchOutputs AvsgMatch(
     // 注意：形状和 stride 信息通过 wrapped tensor 传递，tiling 层使用 GetOriginShape() 和 GetInputStride() 获取
     auto ret = INFER_SHAPE(AvsgMatch,
         OP_INPUT(wrappedSelKvBlkT, wrappedSelKvBlkSt, wrappedSelTopKIn, wrappedFulKvBlkT,
-                 wrappedFulKvActSeq, wrappedFulQActSeq, residentView),
+                 wrappedFulKvActSeq, wrappedFulQActSeq, wrappedResidentTable),
         OP_ATTR(selectionTopkBlockSize, kvBlockSize),
         OP_OUTPUT(selectionKvBlockTable, selectionKvBlockStatus, outSelKvActualSeq,
                   stageTwoCopyMapping, stageTwoCopyCount, selectionTopkIndices));
@@ -119,7 +120,7 @@ AvsgMatchOutputs AvsgMatch(
     // CANN约定：ADD_TO_LAUNCHER_LIST_AICORE(算子名, ...)  →  触发 op_host/*_tiling.cpp 中的 tiling 计算
     auto retAicore = ADD_TO_LAUNCHER_LIST_AICORE(AvsgMatch,
         OP_INPUT(wrappedSelKvBlkT, wrappedSelKvBlkSt, wrappedSelTopKIn, wrappedFulKvBlkT,
-                 wrappedFulKvActSeq, wrappedFulQActSeq, residentView),
+                 wrappedFulKvActSeq, wrappedFulQActSeq, wrappedResidentTable),
         OP_ATTR(selectionTopkBlockSize, kvBlockSize),
         OP_OUTPUT(selectionKvBlockTable, selectionKvBlockStatus, outSelKvActualSeq,
                   stageTwoCopyMapping, stageTwoCopyCount, selectionTopkIndices));

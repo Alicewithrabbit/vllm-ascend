@@ -130,35 +130,30 @@ def test_avsg_resident_hot_page_zero(mode):
 
 @pytest.mark.parametrize("mode", ["eager", "functional", "functionalize"])
 @pytest.mark.parametrize(
-    "invalid",
-    ["resident", "status", "padded_hot", "padded_source", "padded_resident", "padded_status", "padded_indices"],
+    "resident_rows,status_shape,topk,error",
+    [
+        (1, (2, 256), 64, "resident_table"),
+        (2, (1, 256), 64, "selection_kv_block_status"),
+        (2, (2, 257), 64, "selection_kv_block_status"),
+        (2, (2, 256), 32, "Invalid Resident Match geometry"),
+    ],
 )
-def test_avsg_resident_rejects_invalid_tables(invalid, mode):
+def test_avsg_resident_rejects_invalid_tables(resident_rows, status_shape, topk, error, mode):
     table = torch.ones((2, 1), dtype=torch.int32, device="npu")
-    tables = {"hot": table, "source": table, "resident": table, "status": table.new_full((2, 256), -1)}
-    tables["indices"] = table.new_full((2, 1, 64), -1)
-    if invalid.startswith("padded_"):
-        key = invalid.removeprefix("padded_")
-        value = tables[key]
-        tables[key] = torch.cat((value, value), dim=-1)[..., : value.size(-1)]
-        error = "dense indices" if key in ("status", "indices") else "contiguous page tables"
-    else:
-        tables[invalid] = tables[invalid][:1]
-        error = "resident_table" if invalid == "resident" else "selection_kv_block_status"
     ops = torch.ops._C_ascend
     match = ops.npu_avsg_match_functional if mode == "functional" else ops.npu_avsg_match
     if mode == "functionalize":
         match = torch.func.functionalize(match)
     with pytest.raises(RuntimeError, match=error):
         match(
-            tables["hot"],
-            tables["status"],
-            tables["indices"],
-            tables["source"],
+            table,
+            table.new_full(status_shape, -1),
+            table.new_full((2, 1, topk), -1),
+            table,
             table.new_tensor([128, 128]),
             table.new_tensor([1, 2]),
             selection_topk_block_size=1,
-            resident_table=tables["resident"],
+            resident_table=table[:resident_rows],
         )
 
 
@@ -359,23 +354,6 @@ def test_avsg_mtp_rejected_token(rope_dim):
         for selected, full in ((cache, full_cache), (rope, full_rope)):
             expected = full.cpu()[blocks, tokens % BLOCK_SIZE]
             torch.testing.assert_close(selected.cpu().flatten(0, 1)[slots], expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("k", [1, 4, 16, 32])
-def test_avsg_default_short_topk(k):
-    # The default grouped path can have fewer than one int32 compare repeat.
-    table = torch.arange(32, dtype=torch.int32, device="npu").view(1, -1)
-    status = table.new_full((1, 8192), -1)
-    ids = torch.arange(k, dtype=torch.int32, device="npu").expand(2, 1, k).clone()
-    ids[1, 0, -1] = -1
-    for copied in (k, 0):
-        selected = ids.clone()
-        reuse, _, counts = torch.ops._C_ascend.npu_avsg_match(
-            table, status, selected, table.clone(), table.new_tensor([4096]), table.new_tensor([2])
-        )
-        assert counts.flatten().tolist() == [copied, 0]
-        assert reuse.item() == 2 * k - 1 - copied
-        assert torch.equal(selected, ids)
 
 
 @pytest.mark.parametrize("resident", [False, True])

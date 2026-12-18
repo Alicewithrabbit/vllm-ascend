@@ -75,15 +75,6 @@ aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     OP_CHECK(selectionTopkBlockSize > 0 && kvBlockSize > 0,
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "block sizes must be positive."), return ACLNN_ERR_PARAM_INVALID);
 
-    if (residentTable) {
-        OP_CHECK(IsContiguous(selectionKvBlockTable) && IsContiguous(fullKvBlockTable) && IsContiguous(residentTable),
-            OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Resident Match requires contiguous page tables."),
-            return ACLNN_ERR_PARAM_INVALID);
-        OP_CHECK(IsContiguous(selectionKvBlockStatus) && IsContiguous(selectionTopkIndices) &&
-            IsContiguous(fullKvActualSeq) && IsContiguous(fullQActualSeq),
-            OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Resident Match requires dense indices, state and lengths."),
-            return ACLNN_ERR_PARAM_INVALID);
-    }
     UniqueExecutor uniqueExecutor = CREATE_EXECUTOR();
     aclOpExecutor* executorInst = uniqueExecutor.get();
     CHECK_RET(executorInst != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
