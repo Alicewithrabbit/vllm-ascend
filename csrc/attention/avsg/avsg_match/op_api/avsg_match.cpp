@@ -81,8 +81,7 @@ AvsgMatchOutputs AvsgMatch(
 
     OP_CHECK(wrappedSelKvBlkT != nullptr && wrappedSelKvBlkSt != nullptr &&
              wrappedSelTopKIn != nullptr && wrappedFulKvBlkT != nullptr &&
-             wrappedFulKvActSeq != nullptr && wrappedFulQActSeq != nullptr &&
-             (residentTable == nullptr || wrappedResidentTable != nullptr),
+             wrappedFulKvActSeq != nullptr && wrappedFulQActSeq != nullptr,
         OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "WrapViewTensor failed."),
         return nullResult);
 

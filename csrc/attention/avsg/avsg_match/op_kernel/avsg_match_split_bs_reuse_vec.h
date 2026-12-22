@@ -1104,7 +1104,7 @@ private:
 
     // Keep Resident addresses negative until Match has produced Hot slots. -1 stays padding.
     template<bool Resident>
-    __aicore__ inline bool MapRows(LocalTensor<int32_t> ids, LocalTensor<int32_t> pages,
+    __aicore__ inline bool MapSlotIdToAddress(LocalTensor<int32_t> ids, LocalTensor<int32_t> pages,
         int32_t cols, TempBufferCursor cursor, int32_t limit = 0, bool prefix = false)
     {
         const int32_t k = tiling_->topk;
@@ -1174,24 +1174,13 @@ private:
         for (int32_t q = 0; q < n; ++q) {
             CopyInTopKIndices(begin + q);
             auto ids = selTopKIdxQue_.DeQue<int32_t>();
-            resolved += MapRows<true>(ids, pages, cols + 1, cursor, first + q, resolved == q);
+            resolved += MapSlotIdToAddress<true>(ids, pages, cols + 1, cursor, first + q, resolved == q);
             SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
             CopyOutTopKIndices(begin + q, ids);
             SetWaitFlag<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
             selTopKIdxQue_.FreeTensor(ids);
         }
         return resolved;
-    }
-
-    __aicore__ inline void ClearPadding(TempBufferCursor cursor, int64_t begin, int64_t end)
-    {
-        auto row = cursor.Alloc<int32_t>(tiling_->topk);
-        AscendC::Duplicate(row, INVALID_SLOT, tiling_->topk);
-        SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
-        for (int64_t q = begin; q < end; ++q) {
-            CopyOutTopKIndices(q, row);
-        }
-        PipeBarrier<PIPE_ALL>();
     }
 
     __aicore__ inline void StageOne(){
@@ -1208,12 +1197,8 @@ private:
         int32_t firstBatchId = blkIdx_ * tiling_->stageOneMainCoreBsLoopNum;
         int32_t lastBatchId = firstBatchId + stageOneLoopNum_ - 1;
         int64_t gmStart = (firstBatchId == 0) ? 0 : GetActualQSeqLen(firstBatchId - 1) * tiling_->headnum;
-        const int64_t end = GetActualQSeqLen(lastBatchId) * tiling_->headnum;
-        const int64_t gmEnd = useResident_ && lastBatchId == tiling_->batchsize - 1 ? tiling_->t : end;
+        int64_t gmEnd = GetActualQSeqLen(lastBatchId) * tiling_->headnum;
         LocalTensor<int32_t> mismatchNumLocal = rootCursor.Alloc<int32_t>(gmEnd - gmStart);
-        if (gmEnd > end) {
-            ClearPadding(rootCursor, end, gmEnd);
-        }
 
         int64_t curFullKvSeqLen = 0;
         int64_t curFullQSeqLen = 0;
@@ -1231,25 +1216,21 @@ private:
 
             TempBufferCursor cursor = rootCursor.Fork(); // 每个batch重新创建cursor
 
-            if (useResident_) {
-                if (curFullQSeqLen <= 0) {
-                    continue;
-                }
-                if (curFullKvSeqModify < 0 ||
-                    curFullKvSeqLen > tiling_->fullMaxBlockNum * tiling_->fullKvBlockSize) {
-                    ClearPadding(cursor, tOffset, cumQSeqLen);
-                    continue;
-                }
-                tOffset += LookupResident(globalBatchId, tOffset, curFullQSeqLen, curFullKvSeqModify, cursor);
-                curFullQSeqLen = cumQSeqLen - tOffset;
-            } else {
-                InitStageOneCopyMapping(cursor, tOffset, (globalBatchId == tiling_->batchsize-1) ? tiling_->t - tOffset : curFullQSeqLen);
-                SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
-            }
+            InitStageOneCopyMapping(cursor, tOffset, (globalBatchId == tiling_->batchsize-1) ? tiling_->t - tOffset : curFullQSeqLen);
+            SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
 
             if (curFullKvSeqLen <= 0){
                 selKvActSeqLocal.SetValue(loopIdx, 0);
                 continue;
+            }
+
+            if (useResident_) {
+                if (curFullQSeqLen <= 0 || curFullKvSeqModify < 0 ||
+                    curFullKvSeqLen > tiling_->fullMaxBlockNum * tiling_->fullKvBlockSize) {
+                    continue;
+                }
+                tOffset += LookupResident(globalBatchId, tOffset, curFullQSeqLen, curFullKvSeqModify, cursor);
+                curFullQSeqLen = cumQSeqLen - tOffset;
             }
 
             LocalTensor<int32_t> statusLocal = cursor.Alloc<int32_t>(selBlockStatUb_ / sizeof(int32_t));
@@ -1290,13 +1271,13 @@ private:
 
                         ProcessMisMatchTopkId(mismatchMask, selTopKIdLocal, statusLocal, emptyIdxLocal, localFullBlkTable, localSelBlkTable, seqCursor.Fork(), globalIndex, mismatchNum, tiling_->topk);
                     }
+                    if (useResident_) {
+                        MapSlotIdToAddress<false>(selTopKIdLocal, localSelBlkTable, tiling_->selMaxBlockNum,
+                            cursor.Fork());
+                    }
                     SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
                     mismatchNumLocal.SetValue(globalIndex - gmStart, static_cast<int32_t>(mismatchNum));
                     SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
-                    if (useResident_) {
-                        MapRows<false>(selTopKIdLocal, localSelBlkTable, tiling_->selMaxBlockNum, cursor.Fork());
-                        SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
-                    }
                     CopyOutTopKIndices(globalIndex, selTopKIdLocal);
                     SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
                     selTopKIdxQue_.FreeTensor(selTopKIdLocal);
@@ -1308,10 +1289,7 @@ private:
             CopyOutState(loopIdx, statusLocal);
             SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
         }
-        if (gmEnd > gmStart) {
-            CopyOutMismatchNum(gmStart, mismatchNumLocal, (gmEnd - gmStart) * sizeof(int32_t));
-        }
-        SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+        CopyOutMismatchNum(gmStart, mismatchNumLocal, (gmEnd - gmStart) * sizeof(int32_t));
         CopyOutSelKvActSeq(selKvActSeqLocal);
     }
 

@@ -168,8 +168,8 @@ def test_avsg_resident_mtp_replay(resident_cols):
     resident[0, :3] = torch.tensor([16, 17, 18], **opts)
     resident[1, 0] = 19
     status = torch.full((4, 1024), -1, **opts)
-    ends = torch.tensor([4, 8, 12, 12], **opts)
-    lengths = torch.tensor([260, 260, 260, 0], **opts)
+    ends = torch.tensor([4, 8, 12, 16], **opts)
+    lengths = torch.full((4,), 260, **opts)
     logical = torch.full((16, 1, topk), -1, **opts)
     logical[:, 0, :7] = torch.tensor([7, -1, 129, 256, 257, 258, 259], **opts)
     selected = torch.empty_like(logical)
@@ -186,20 +186,30 @@ def test_avsg_resident_mtp_replay(resident_cols):
             hot, status, selected, source, lengths, ends, selection_topk_block_size=1, resident_table=resident
         )
         torch.ops._C_ascend.npu_avsg_copy(cache[:, :, :0], cache, full[:, :, :0], full, ends, mapping, counts)
-        return reuse, counts
+        return reuse, mapping, counts
 
     step()
     graph = torch_npu.npu.NPUGraph()
     with torch_npu.npu.graph(graph):
-        reuse, counts = step()
+        reuse, mapping, counts = step()
     status.fill_(-1)
+    graph.replay()
+    assert counts[12:].sum().item() > 0
+
+    # Drop the fourth request without changing the graph or clearing its old copy plan.
+    ends[-1] = 12
+    lengths[-1] = 0
+    status.fill_(-1)
+    cache[12:16].fill_(125)
     for value in (117, 118):
         # Reject the three draft positions and reuse them with different payloads.
         full[11, 1:4].fill_(value)
         graph.replay()
         assert reuse[0].item() == reuse[-1].item() == 0
-        assert counts[:4].sum().item() == counts[12:].sum().item() == 0
-        assert torch.all(selected[12:] == -1).item()
+        assert counts[:4].sum().item() == 0
+        assert torch.all(mapping[12:] == -1).item()
+        assert torch.equal(selected[12:], logical[12:])
+        assert torch.all(cache[12:16] == 125).item()
         assert torch.all(status[-1] == -1).item()
         actual, reference = cache.cpu().flatten(0, 1), full.cpu().flatten(0, 1)
         for row, output in enumerate(selected.cpu()[:12, 0]):
@@ -213,6 +223,16 @@ def test_avsg_resident_mtp_replay(resident_cols):
                     assert dst // block in hot[b].tolist()
                 assert torch.equal(actual[dst], reference[source[b, page].item() * block + offset])
             assert output[len(tokens) :].eq(-1).all()
+
+    # No live queries, even for the three requests with nonzero KV lengths.
+    ends.zero_()
+    previous_status, previous_cache = status.clone(), cache.clone()
+    graph.replay()
+    assert torch.all(reuse == 0).item()
+    assert torch.all(mapping == -1).item()
+    assert torch.equal(selected, logical)
+    assert torch.equal(status, previous_status)
+    assert torch.equal(cache, previous_cache)
 
 
 @pytest.mark.parametrize(
