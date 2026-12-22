@@ -157,6 +157,32 @@ def test_avsg_resident_rejects_invalid_tables(resident_rows, status_shape, topk,
         )
 
 
+@pytest.mark.parametrize("resident_cols", [1, 2])
+def test_avsg_resident_overrides_warm_hot(resident_cols):
+    # Both tokens are Hot. The middle step also has a Resident copy of the first page.
+    opts = {"dtype": torch.int32, "device": "npu"}
+    hot = torch.arange(4, **opts).view(1, 4)
+    source = torch.tensor([[1, 2]], **opts)
+    resident = torch.zeros((1, resident_cols), **opts)
+    status = torch.full((1, 1024), -1, **opts)
+    logical = torch.full((1, 1, 64), -1, **opts)
+    logical[0, 0, :5] = torch.tensor([7, -1, 129, -1, 130], **opts)
+    lengths, ends = hot.new_tensor([130]), hot.new_tensor([1])
+    for page, hits, misses in ((0, 0, 2), (5, 1, 0), (0, 2, 0)):
+        resident[0, 0] = page
+        selected = logical.clone()
+        reuse, _, count = torch.ops._C_ascend.npu_avsg_match(
+            hot, status, selected, source, lengths, ends, selection_topk_block_size=1, resident_table=resident
+        )
+        assert (reuse.item(), count.item()) == (hits, misses)
+        assert selected[0, 0, :2].tolist() == [page * 128 + 7, 129]
+        assert selected[0, 0, 2:].eq(-1).all()
+        if page:
+            # Only the Hot hit renews its lifetime.
+            lifetimes = status[0, ::2] >> 24
+            assert lifetimes[7].item() < lifetimes[129].item()
+
+
 @pytest.mark.parametrize("resident_cols", [3, 5])
 def test_avsg_resident_mtp_replay(resident_cols):
     block, topk = 128, 64
