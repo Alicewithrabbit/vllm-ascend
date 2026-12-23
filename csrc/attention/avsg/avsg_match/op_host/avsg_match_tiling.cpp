@@ -22,7 +22,7 @@ constexpr int32_t FULL_KV_ACTSEQ_IDX = 4;
 constexpr int32_t FULL_Q_ACTSEQ_IDX = 5;
 constexpr int32_t RESIDENT_TABLE_IDX = 6;
 constexpr int64_t RESIDENT_VECTOR_WIDTH = 64;
-constexpr int64_t MAX_RESIDENT_HOT_SLOTS = 8192;
+constexpr int64_t MAX_SHARD_SLOTS = 8192;
 constexpr int64_t DEFAULT_TOPK_BLOCK_SIZE = 64;
 constexpr size_t CONST1 = 1;
 constexpr size_t CONST2 = 2;
@@ -256,7 +256,7 @@ ge::graphStatus AvsgMatchTiling::GetResidentInfo()
         OPS_LOG_E(context_->GetNodeName(), "selection_kv_block_status needs a row per request and two words per slot."),
         return ge::GRAPH_FAILED);
     OPS_ERR_IF(batchSize_ < 1 || t_ > INT32_MAX || tilingData_.get_fullMaxBlockNum() < 1 ||
-        stateSize_ > MAX_RESIDENT_HOT_SLOTS || topk_ <= 0 || topk_ % RESIDENT_VECTOR_WIDTH != 0 ||
+        stateSize_ > 4 * MAX_SHARD_SLOTS || topk_ <= 0 || topk_ % RESIDENT_VECTOR_WIDTH != 0 ||
         stateSize_ % topk_ != 0,
         OPS_LOG_E(context_->GetNodeName(), "Invalid Resident Match geometry."), return ge::GRAPH_FAILED);
     tilingData_.set_residentMaxBlockNum(residentShape.GetDim(1));
@@ -315,13 +315,21 @@ ge::graphStatus AvsgMatchTiling::DoOpTiling()
     tilingData_.set_stageOneMainCoreBsLoopNum(bsCoreFactor);
     tilingData_.set_stageOneTailCoreBsLoopNum(tailCoreBsFactor);
 
+    int64_t parts = 1;
+    tilingKey_ = tilingData_.get_residentMaxBlockNum() && stateSize_ >= MAX_SHARD_SLOTS;
+    if (tilingKey_) {
+        // Keep shard ownership stable when graph occupancy changes.
+        auto rows = context_->GetRequiredInputShape(SEL_KV_BLOCK_STAT_IDX)->GetOriginShape().GetDim(0);
+        parts = stateSize_ / MAX_SHARD_SLOTS;
+        while (stateSize_ / parts > MAX_TOPK_NUM && 2 * parts <= coreNum_ / rows) parts *= 2;
+        tilingData_.set_statesize(stateSize_ / parts);
+    }
     const int64_t topkUb = CeilAlign(topk_ * static_cast<int64_t>(sizeof(int32_t)), ubBlockSize_);
-    const int64_t statusUb = CeilAlign(stateSize_ * 2 * static_cast<int64_t>(sizeof(int32_t)), ubBlockSize_);
+    const int64_t statusUb = CeilAlign((tilingKey_ ? MAX_SHARD_SLOTS : stateSize_) * int64_t(sizeof(uint64_t)), ubBlockSize_);
     const int64_t seqUb = CeilAlign(bsCoreFactor * static_cast<int64_t>(sizeof(int32_t)), ubBlockSize_);
     OPS_ERR_IF(topkUb + statusUb + seqUb >= ubSize_,
         OPS_LOG_E(context_->GetNodeName(), "StageOne UB is insufficient."), return ge::GRAPH_FAILED);
-    context_->SetBlockDim(bsCoreNum);
-    tilingKey_ = 0;
+    context_->SetBlockDim(bsCoreNum * std::min(parts, coreNum_ / bsCoreNum));
     return ge::GRAPH_SUCCESS;
 }
 

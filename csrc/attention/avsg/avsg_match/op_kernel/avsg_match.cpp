@@ -29,6 +29,8 @@ extern "C" __global__ __aicore__ void avsg_match(
 
     TPipe pipe;
     GET_TILING_DATA(tilingData, tiling);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIV_1_0);
 
     AvsgMatchSplitBsReuseVec op(&pipe, &tilingData);
     op.Init(selection_kv_block_table, selection_kv_block_status, selection_topk_indices,
