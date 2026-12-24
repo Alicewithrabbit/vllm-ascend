@@ -348,6 +348,7 @@ private:
         DataCopyExtParams dataCopyParamsSt{
             static_cast<uint16_t>(1), static_cast<uint32_t>(selBlockStatUb_), 0, 0, 0};
         DataCopyPad(selBlockStatLocal, selKvBlockStatusGm_[loopIdx * selBlockStatUb_/sizeof(int32_t)], dataCopyParamsSt, dataCopyPadParams);
+        SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
     }
 
     __aicore__ inline void LoadBlockTables(TempBufferCursor& cursor, int32_t globalBatchId,
@@ -357,11 +358,14 @@ private:
         int64_t fullBlkTableSize = CeilAlign(tiling_->fullMaxBlockNum, static_cast<int64_t>(UB_BLOCK_ALIGN_BYTES));
         int64_t selBlkTableSize = CeilAlign(tiling_->selMaxBlockNum, static_cast<int64_t>(UB_BLOCK_ALIGN_BYTES));
         localFullBlkTable = cursor.Alloc<int32_t>(fullBlkTableSize);
-        residentCols_ = Std::min(tiling_->residentMaxBlockNum,
-            (kvLen + tiling_->fullKvBlockSize - 1) >> tiling_->fullKvBlockSizeLog2);
-        if (useResident_) selBlkTableSize = residentBase_ + residentCols_ + 1;
+        if (useResident_) {
+            residentCols_ = Std::min(tiling_->residentMaxBlockNum,
+                (kvLen + tiling_->fullKvBlockSize - 1) >> tiling_->fullKvBlockSizeLog2);
+            selBlkTableSize = residentBase_ + residentCols_ + 1;
+        }
         localSelBlkTable = cursor.Alloc<int32_t>(selBlkTableSize);
 
+        SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
         DataCopyPadExtParams<int32_t> padParams{false, 0, 0, 0};
         DataCopyExtParams fullCopyParams{
             static_cast<uint16_t>(1),
@@ -1120,7 +1124,7 @@ private:
         AscendC::Adds(statusLocal, statusLocal, static_cast<int32_t>(-curReqKvLength), totalNum);
         AscendC::PipeBarrier<PIPE_V>();
 
-        TempBufferCursor tmpCursor = cursor.Fork();
+        // Rewinding before tmpMask puts the interleave mask in Select's temporary UB at 16K slots on A3.
         LocalTensor<uint8_t> tmpMask = cursor.Alloc<uint8_t>(totalNum);
         isNegative(tmpMask, statusLocal, cursor.Fork(), true, totalNum);
 
@@ -1132,7 +1136,7 @@ private:
             topkId.template ReinterpretCast<float>(), statusLocal.template ReinterpretCast<float>(),
             AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, totalNum);
         PipeBarrier<PIPE_V>();
-        InterleaveTensors(statusLocal, topkId, topkIdx, tmpCursor, totalNum, totalNum);
+        InterleaveTensors(statusLocal, topkId, topkIdx, cursor, totalNum, totalNum);
 
     }
 
@@ -1232,16 +1236,25 @@ private:
                 curFullKvSeqLen > tiling_->fullMaxBlockNum * tiling_->fullKvBlockSize)) continue;
 
             LocalTensor<int32_t> statusLocal = cursor.Alloc<int32_t>(selBlockStatUb_ / sizeof(int32_t));
-            // Status and all page tables share the same load fence.
             CopyInBlockStatus(loopIdx, statusLocal);
+            SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+
+            // The tables and masks are live only between decay and MTP cleanup.
+            auto statusScratch = cursor.Fork();
+            DecrementRecordCounters(statusLocal, statusScratch, 1, tiling_->statesize);
+
             LocalTensor<int32_t> localFullBlkTable, localSelBlkTable;
             LocalTensor<uint8_t> residentMasks;
-            if (useResident_) residentMasks = cursor.Alloc<uint8_t>(curFullQSeqLen * 2 * maskStride_);
-            LoadBlockTables(cursor, globalBatchId, localFullBlkTable, localSelBlkTable, curFullKvSeqLen);
-            DecrementRecordCounters(statusLocal, cursor.Fork(), 1, tiling_->statesize);
+            if (useResident_) {
+                residentMasks = cursor.Alloc<uint8_t>(curFullQSeqLen * 2 * maskStride_);
+                LoadBlockTables(cursor, globalBatchId, localFullBlkTable, localSelBlkTable, curFullKvSeqLen);
+            }
             // Per-query Hot candidates become the final miss counts after probing.
             if (curFullQSeqLen > 0) RefreshMatchStatus(statusLocal, cursor.Fork(), tOffset, curFullQSeqLen,
                 residentMasks, localSelBlkTable, curFullKvSeqModify, mismatchNumLocal[tOffset - gmStart]);
+            if (!useResident_ && curFullQSeqLen > 0) {
+                LoadBlockTables(cursor, globalBatchId, localFullBlkTable, localSelBlkTable, curFullKvSeqLen);
+            }
 
             uint64_t reusedNum = 0;
             for (int64_t seqIdx = 0; seqIdx < curFullQSeqLen; seqIdx++) {
@@ -1303,7 +1316,7 @@ private:
                 }
             }
             selKvActSeqLocal.SetValue(loopIdx, reusedNum);
-            clearMtpToken(statusLocal, curFullKvSeqModify+1, cursor.Fork(), tiling_->statesize);
+            clearMtpToken(statusLocal, curFullKvSeqModify+1, statusScratch, tiling_->statesize);
             SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
             CopyOutState(loopIdx, statusLocal);
             SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
